@@ -1,0 +1,10 @@
+{
+ "headset": {
+  "id": "{0.0.0.00000000}.{8658f8fb-7708-473a-acc5-f651a5c530b1}",
+  "name": "Headphones (A50 Game)"
+ },
+ "speakers": {
+  "id": "{0.0.0.00000000}.{9d413a93-0b60-4bf5-b26b-cd2a0c4bd109}",
+  "name": "Realtek HD Audio 2nd output (Realtek(R) Audio)"
+ }
+}
