@@ -1,612 +1,45 @@
-"""MixAmp Control: the MixAmp's big dial as the volume knob for the A50 and the AIWA speakers.
-One window by the clock. Holds the live control, the guided measurement, the output choice,
-PS5 mode and the USB dial. Data stays in %LOCALAPPDATA%\\KnobController\\MixAmpA50.
+"""MixAmp Control: the MixAmp's big dial as the volume knob for the A50 and the speakers.
+This file is the window, the tray icon and the popups. mixamp_host.py does the work, in its own
+process. Data stays in %LOCALAPPDATA%\\KnobController\\MixAmpA50.
 """
-import sys, os, json, time, math, queue, threading, subprocess, zipfile, shutil, types, ctypes
+import sys, os, json, time, re, threading, subprocess, ctypes, html
 from pathlib import Path
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import mixamp_engine as m
+from PySide6.QtCore import Qt, QObject, QTimer, Signal, QRectF, QPointF, QSettings, QSize
+from PySide6.QtGui import QFontDatabase, QIcon, QPainter, QColor, QPen, QAction, QPixmap, QShortcut, QKeySequence
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QStackedWidget, QTextBrowser,
+                               QPlainTextEdit, QComboBox, QSystemTrayIcon, QMenu, QFileDialog, QSizePolicy, QAbstractButton, QFrame, QScrollArea)
+import mixamp_dial as D
+import mixamp_popup
+from mixamp_dial import LIGHT, TEXT, SOFT, FAINT, font, icon
 
 APP = 'MixAmp Control'
-BG = '#f3f3f3'; INK = '#202020'; MUTED = '#6b6b6b'; GREEN = '#2e9e4f'; BLUE = '#2f6fb5'
-RED = '#d62828'; DEAD = '#cfcfcf'; FACE = '#9b9b9b'; AMBER = '#c77700'
-UI = queue.Queue()
-LOGFILE = m.ROOT / 'status.log'
+PANEL = '#1B1F24'; LINE = '#2C323A'
+DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'KnobController' / 'MixAmpA50'
 
-
-def log(msg):
-    msg = str(msg)
-    UI.put(('log', msg))
-    try:
-        with LOGFILE.open('a', encoding='utf-8') as f:
-            f.write(time.strftime('%H:%M:%S ') + msg + '\n')
-    except OSError:
-        pass
-
-
-def com_init():
-    try:
-        import comtypes
-        comtypes.CoInitializeEx(comtypes.COINIT_APARTMENTTHREADED)
-    except Exception:
-        pass
-
-
-# ---------------------------------------------------------------- engine threads
-class Engine:
-    """Runs live control (or PS5 mode) in a worker thread; measurement in another."""
-    def __init__(self):
-        self.stop = threading.Event()
-        self.thread = None
-        self.state = 'stopped'          # stopped | running | measuring
-        self.answer = threading.Event()
-        self.cancel = False
-        m.HALT = types.SimpleNamespace(exists=lambda: self.stop.is_set() or self.cancel)
-
-    # live control ------------------------------------------------------------
-    def start(self):
-        if self.thread and self.thread.is_alive(): return
-        self.stop.clear(); self.cancel = False
-        self.state = 'running'
-        self.thread = threading.Thread(target=self._live, daemon=True); self.thread.start()
-
-    def halt(self, wait=4.):
-        self.stop.set(); self.answer.set()
-        if self.thread: self.thread.join(wait)
-        self.state = 'stopped'
-        m.STATUS.update(mode='stopped', msg='Stopped', level=None)
-
-    def _live(self):
-        com_init()
-        journal = m.Journal()
-        while not self.stop.is_set():
-            if m.PS5.exists():
-                m.ps5_wait(self.stop.is_set, m.STATUS)
-                continue
-            try:
-                cal = m.load()
-            except Exception as e:
-                m.STATUS.update(mode='setup', msg='No measured profile yet. Press "Measure the dials".', level=None)
-                log(f'Not started: {e}')
-                self.state = 'stopped'; return
-            dual = bool(cal.get('dual') and m.MODES.exists())
-            if cal.get('dual') and not m.MODES.exists():
-                log('Headset only until the outputs are picked ("Pick outputs").')
-            a = m.Audio(journal)
-            try:
-                a.open(cal, dual=dual)
-                if m.live(a, cal) != 'ps5': break
-            except Exception as e:
-                m.STATUS.update(mode='paused', msg=f'Paused: {e}', level=None)
-                log(f'Paused: {e}. Retrying in 4 seconds.')
-                self.stop.wait(4)
-            finally:
-                a.close(); m.CURRENT.clear()
-                if hasattr(m.sd, '_terminate') and hasattr(m.sd, '_initialize'):
-                    try: m.sd._terminate(); m.sd._initialize()
-                    except Exception: pass
-        try: journal.save()
-        except Exception: pass
-        self.state = 'stopped'
-
-    # measurement ---------------------------------------------------------------
-    def measure(self, done):
-        self.halt()
-        self.cancel = False; self.stop.clear()
-        self.state = 'measuring'
-        def prompt(text, theta=None):
-            self.answer.clear()
-            UI.put(('prompt', text, theta))
-            while not self.answer.wait(.1):
-                if self.cancel: break
-            if self.cancel: raise KeyboardInterrupt()
-            return ''
-        m.prompt = prompt
-        def run():
-            com_init()
-            ok = False
-            try:
-                try: old = m.load_auto()
-                except Exception: old = None
-                a = m.Audio(m.Journal())
-                try: ok = m.measure(a, old) is not None
-                finally: a.close()
-            except KeyboardInterrupt:
-                log('Measurement cancelled. Your saved profile is unchanged.')
-            except Exception as e:
-                log(f'Measurement stopped: {e}')
-            self.state = 'stopped'
-            UI.put(('measured', ok))
-            done(ok)
-        self.thread = threading.Thread(target=run, daemon=True); self.thread.start()
-
-
-# ---------------------------------------------------------------- USB dial helper
-class Knob:
-    """Starts knob.ps1 (the USB dial's proven gesture code) and restarts it if it stops."""
-    def __init__(self):
-        self.proc = None; self.last = 0.; self.note = 'USB dial: starting'
-        self.ready = m.ROOT / 'knob-ready.txt'; self.err = m.ROOT / 'knob-error.txt'
-
-    def tick(self):
-        if os.name != 'nt': self.note = 'USB dial: Windows only'; return
-        if self.proc and self.proc.poll() is None:
-            if self.ready.exists(): self.note = 'USB dial: ready (turn right = PS5 on, left = off)'
-            return
-        if self.proc is not None:
-            msg = self.err.read_text(errors='ignore').strip() if self.err.exists() else 'stopped'
-            self.note = 'USB dial: ' + ('old dial controller still running. Run Install.cmd again.' if 'previous' in msg else msg)
-            self.proc = None
-        if time.time() - self.last < 10: return
-        self.last = time.time()
-        for f in (self.ready, self.err): f.unlink(missing_ok=True)
-        exe = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
-        args = [str(exe), '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
-                '-File', str(HERE / 'knob.ps1'), '-Flag', str(m.PS5), '-Ready', str(self.ready), '-ErrFile', str(self.err)]
-        try:
-            self.proc = subprocess.Popen(args, creationflags=0x08000000)   # no console window
-            self.note = 'USB dial: starting'
-        except OSError as e:
-            self.note = f'USB dial: could not start ({e})'
-
-    def close(self):
-        if self.proc and self.proc.poll() is None:
-            try: self.proc.terminate()
-            except OSError: pass
-
-
-# ---------------------------------------------------------------- on-screen popup
-class Overlay:
-    """A Caps-Lock-style popup over everything: shows a line for a moment, then fades.
-    Never takes focus (games keep the keyboard) and lets clicks pass through."""
-    def __init__(self, root):
-        self.root = root; self.top = tk.Toplevel(root); self.job = None
-        t = self.top
-        t.overrideredirect(True); t.configure(bg='#1e1e1e')
-        try: t.attributes('-topmost', True); t.attributes('-alpha', 0.0)
-        except tk.TclError: pass
-        self.lbl = tk.Label(t, text='', font=('Segoe UI Semibold', 20), fg='white', bg='#1e1e1e', padx=28, pady=14)
-        self.lbl.pack()
-        t.update_idletasks()
-        self.hwnd = None
-        if os.name == 'nt':
-            try:
-                u = ctypes.windll.user32
-                self.hwnd = u.GetParent(t.winfo_id()) or t.winfo_id()
-                GWL_EXSTYLE = -20
-                ex = u.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
-                u.SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex | 0x80000 | 0x20 | 0x80 | 0x8000000)  # layered, click-through, tool, no-activate
-            except Exception:
-                self.hwnd = None
-
-    def show(self, text, colour='#2f6fb5', secs=1.6):
-        t = self.top
-        self.lbl.config(text=text, bg=colour); t.configure(bg=colour)
-        t.update_idletasks()
-        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
-        x = (t.winfo_screenwidth() - w) // 2; y = t.winfo_screenheight() - h - 140
-        t.geometry(f'{w}x{h}+{x}+{y}')
-        if self.hwnd:
-            try: ctypes.windll.user32.SetWindowPos(self.hwnd, -1, x, y, w, h, 0x10 | 0x40)   # topmost, no activate, show
-            except Exception: pass
-        try: t.attributes('-alpha', 0.92)
-        except tk.TclError: pass
-        if self.job: self.root.after_cancel(self.job)
-        self.job = self.root.after(int(secs * 1000), lambda: self.fade(0.92))
-
-    def fade(self, a):
-        a -= 0.08
-        try: self.top.attributes('-alpha', max(a, 0.0))
-        except tk.TclError: return
-        self.job = self.root.after(30, lambda: self.fade(a)) if a > 0 else None
-
-
-# ---------------------------------------------------------------- the window
-def hours_to_deg(h):            # dial position in hours clockwise from 9 o'clock -> Tk degrees
-    return 180. - 30. * h
-
-
-class AppWindow:
-    def __init__(self, root, background=False):
-        self.root = root; self.engine = Engine(); self.knob = Knob()
-        self.target = None; self.small_target = None; self.prompting = False
-        root.title(APP); root.configure(bg=BG); root.geometry('1060x640'); root.minsize(980, 620)
-        root.protocol('WM_DELETE_WINDOW', self.hide)
-        self.font = ('Segoe UI', 10); self.big = ('Segoe UI Semibold', 22); self.mid = ('Segoe UI Semibold', 13)
-        style = ttk.Style(root)
-        try: style.theme_use('vista' if os.name == 'nt' else 'clam')
-        except tk.TclError: pass
-
-        left = tk.Frame(root, bg=BG); left.pack(side='left', fill='y', padx=(14, 6), pady=12)
-        self.cv = tk.Canvas(left, width=380, height=600, bg=BG, highlightthickness=0); self.cv.pack()
-        right = tk.Frame(root, bg=BG); right.pack(side='left', fill='both', expand=True, padx=(6, 14), pady=12)
-
-        self.mode_lbl = tk.Label(right, text='', font=self.big, bg=BG, fg=INK, anchor='w'); self.mode_lbl.pack(fill='x')
-        self.msg_lbl = tk.Label(right, text='', font=self.mid, bg=BG, fg=MUTED, anchor='w', justify='left', wraplength=540)
-        self.msg_lbl.pack(fill='x', pady=(2, 8))
-
-        # prompt area (measurement)
-        self.prompt_box = tk.Frame(right, bg='#fff7e6', highlightbackground=AMBER, highlightthickness=1)
-        self.prompt_lbl = tk.Label(self.prompt_box, text='', font=self.mid, bg='#fff7e6', fg=INK, justify='left', wraplength=520, anchor='w')
-        self.prompt_lbl.pack(fill='x', padx=12, pady=(10, 6))
-        pb = tk.Frame(self.prompt_box, bg='#fff7e6'); pb.pack(fill='x', padx=12, pady=(0, 10))
-        ttk.Button(pb, text='Done  (Enter)', command=self.answer).pack(side='left')
-        ttk.Button(pb, text='Cancel measurement', command=self.cancel_measure).pack(side='left', padx=8)
-        root.bind('<Return>', lambda e: self.answer())
-
-        bar = tk.Frame(right, bg=BG); bar.pack(fill='x', pady=(0, 8))
-        self.run_btn = ttk.Button(bar, text='Stop', command=self.toggle_run); self.run_btn.pack(side='left')
-        self.ps5_btn = ttk.Button(bar, text='PS5 mode: off', command=self.toggle_ps5); self.ps5_btn.pack(side='left', padx=6)
-        ttk.Button(bar, text='Measure the dials', command=self.measure).pack(side='left')
-        ttk.Button(bar, text='Pick outputs', command=self.pick_outputs).pack(side='left', padx=6)
-        ttk.Button(bar, text='Set-up guide', command=self.guide).pack(side='left')
-        bar2 = tk.Frame(right, bg=BG); bar2.pack(fill='x', pady=(0, 8))
-        ttk.Button(bar2, text='Check set-up', command=self.check).pack(side='left')
-        ttk.Button(bar2, text='Back up my data', command=self.backup).pack(side='left', padx=6)
-        ttk.Button(bar2, text='Restore data', command=self.restore).pack(side='left')
-        ttk.Button(bar2, text='Quit', command=self.quit).pack(side='right')
-
-        self.checks = tk.Label(right, text='', font=self.font, bg=BG, fg=INK, justify='left', anchor='nw', wraplength=600)
-        self.checks.pack(fill='x', pady=(0, 6))
-        tk.Label(right, text='Log', font=('Segoe UI Semibold', 10), bg=BG, fg=MUTED, anchor='w').pack(fill='x')
-        self.logbox = tk.Text(right, height=10, font=('Consolas', 9), bg='white', fg=INK, relief='flat', wrap='word')
-        self.logbox.pack(fill='both', expand=True)
-
-        self.tray = None; self.make_tray()
-        self.osd = Overlay(root); self.seen_ps5 = m.PS5.exists(); self.seen_mode = None
-        self.cal = None; self.refresh_profile()
-        self.check()
-        if self.cal: self.engine.start()
-        else: self.guide()
-        if background and self.tray: root.withdraw()
-        root.after(50, self.pump); root.after(120, self.draw_loop); root.after(500, self.slow_loop)
-
-    # ------------------------------------------------------------ tray
-    def make_tray(self):
-        try:
-            import pystray
-            from PIL import Image, ImageDraw
-        except Exception:
-            return
-        try:
-            img = Image.open(HERE / 'mixamp.png')
-        except OSError:
-            img = Image.new('RGBA', (64, 64), (0, 0, 0, 0)); d = ImageDraw.Draw(img)
-            d.ellipse((4, 4, 60, 60), fill=(155, 155, 155, 255), outline=(40, 40, 40, 255), width=4)
-            d.line((32, 32, 46, 14), fill=(20, 20, 20, 255), width=6)
-        menu = pystray.Menu(pystray.MenuItem('Open', lambda *_: UI.put(('show',)), default=True),
-                            pystray.MenuItem('PS5 mode', lambda *_: UI.put(('ps5',)), checked=lambda *_: m.PS5.exists()),
-                            pystray.MenuItem('Quit', lambda *_: UI.put(('quit',))))
-        self.tray = pystray.Icon('mixamp', img, APP, menu)
-        try: self.tray.run_detached()
-        except Exception: self.tray = None
-
-    def hide(self):
-        if self.tray: self.root.withdraw()
-        else: self.root.iconify()
-
-    def show(self):
-        self.root.deiconify(); self.root.lift(); self.root.focus_force()
-
-    def quit(self):
-        self.engine.cancel = True; self.engine.halt(); self.knob.close()
-        if self.tray:
-            try: self.tray.stop()
-            except Exception: pass
-        self.root.destroy()
-        os._exit(0)
-
-    # ------------------------------------------------------------ loops
-    def pump(self):
-        try:
-            while True:
-                ev = UI.get_nowait()
-                if ev[0] == 'log':
-                    self.logbox.insert('end', ev[1] + '\n'); self.logbox.see('end')
-                    if int(self.logbox.index('end-1c').split('.')[0]) > 800: self.logbox.delete('1.0', '200.0')
-                elif ev[0] == 'prompt': self.show_prompt(ev[1], ev[2])
-                elif ev[0] == 'measured': self.after_measure(ev[1])
-                elif ev[0] == 'show': self.show()
-                elif ev[0] == 'ps5': self.toggle_ps5()
-                elif ev[0] == 'quit': self.quit(); return
-        except queue.Empty:
-            pass
-        self.root.after(50, self.pump)
-
-    def slow_loop(self):
-        self.knob.tick()
-        self.update_labels()
-        self.root.after(500, self.slow_loop)
-
-    def popups(self):
-        ps5 = m.PS5.exists()
-        if ps5 != self.seen_ps5:
-            self.seen_ps5 = ps5
-            self.osd.show('PS5 mode ON  ·  tones off' if ps5 else 'PS5 mode OFF  ·  tones on', BLUE if ps5 else '#444444')
-        mode = m.STATUS.get('mode') if self.engine.state == 'running' and not ps5 else None
-        if mode in ('headset', 'speakers') and mode != self.seen_mode:
-            if self.seen_mode in ('headset', 'speakers'):
-                self.osd.show('Headset (A50)' if mode == 'headset' else 'Speakers', GREEN if mode == 'headset' else BLUE)
-            self.seen_mode = mode
-
-    def draw_loop(self):
-        try: self.popups()
-        except Exception: pass
-        try: self.draw()
-        except Exception as e: self.cv.delete('all'); self.cv.create_text(190, 300, text=f'drawing error: {e}')
-        self.root.after(120, self.draw_loop)
-
-    # ------------------------------------------------------------ status
-    def refresh_profile(self):
-        try: self.cal = m.load_angle()
-        except Exception as e:
-            self.cal = None; log(f'{e}')
-            m.STATUS.update(mode='setup', msg=str(e), level=None)
-
-    def update_labels(self):
-        st = m.STATUS; mode = st.get('mode')
-        if self.engine.state == 'measuring':
-            self.mode_lbl.config(text='Measuring the dials', fg=AMBER)
-        elif m.PS5.exists():
-            self.mode_lbl.config(text='PS5 mode', fg=BLUE)
-            self.msg_lbl.config(text='Tones off. Speakers on the MixAmp headphone jack: the big dial is their volume.\n'
-                                     'To go back: put the PC cable back in the MixAmp jack, then turn the USB dial left.')
-        elif self.engine.state == 'stopped':
-            self.mode_lbl.config(text='Stopped' if self.cal else 'Set-up needed', fg=MUTED)
-            self.msg_lbl.config(text=st.get('msg', '') if mode == 'setup' else
-                                ('Press Start.' if self.cal else 'Follow the set-up guide, then press "Measure the dials".'))
-        else:
-            lvl = st.get('level'); pct = '' if lvl is None else f'  {round(100 * lvl / 21)}%'
-            name = {'headset': 'Headset (A50)', 'speakers': 'Speakers (AIWA)', 'paused': 'Paused',
-                    'ps5': 'PS5 mode'}.get(mode, 'Starting')
-            self.mode_lbl.config(text=name + pct, fg=GREEN if mode == 'headset' else BLUE if mode == 'speakers' else MUTED)
-            import re
-            msg = st.get('msg', '')
-            self.msg_lbl.config(text='' if re.fullmatch(r'(A50|Speakers) \d+%', msg or '') else msg)
-        self.run_btn.config(text='Stop' if self.engine.state == 'running' else 'Start')
-        self.ps5_btn.config(text='PS5 mode: on' if m.PS5.exists() else 'PS5 mode: off')
-        lines = self.check_lines + [self.knob.note]
-        self.checks.config(text='\n'.join(lines))
-
-    def check(self):
-        lines = []
-        if self.cal:
-            th = sorted(zip(self.cal['knot_theta'], self.cal['knot_level']))
-            t = f"Profile from {self.cal.get('created', '?')}: headset 0 at {m.clock(th[0][0])}, full at {m.clock(th[-1][0])}"
-            if self.cal.get('dual'):
-                v = self.cal['dual']['voice']; t += f"; speakers 0 at {m.clock(v['theta_lo'])}, full at {m.clock(v['theta_hi'])}"
-            lines.append('✓ ' + t)
-        else:
-            lines.append('✗ No measured profile yet')
-        if m.MODES.exists():
-            c = json.loads(m.MODES.read_text()); lines.append(f"✓ Outputs: headset = {c['headset']['name']}, speakers = {c['speakers']['name']}")
-        else:
-            lines.append('✗ Outputs not picked (needed for speaker mode)')
-        lvl = m.line_in_level(); want = (self.cal or {}).get('line_in_level') or 50
-        if lvl is None: lines.append('? Line In level: could not read it')
-        elif abs(lvl - want) <= 1: lines.append(f'✓ Line In level {lvl} (measured at {want})')
-        else: lines.append(f'⚠ Line In level is {lvl}; it was {want} when measured. Set it back, or measure again.')
-        self.check_lines = lines
-        self.update_labels() if hasattr(self, 'knob') else None
-
-    # ------------------------------------------------------------ actions
-    def toggle_run(self):
-        if self.engine.state == 'running': self.engine.halt()
-        elif self.engine.state == 'stopped':
-            self.refresh_profile(); self.engine.start()
-
-    def toggle_ps5(self):
-        try:
-            if m.PS5.exists(): m.PS5.unlink()
-            else: m.PS5.write_text('on')
-        except OSError as e:
-            messagebox.showerror(APP, str(e))
-        if self.engine.state == 'stopped' and self.cal: self.engine.start()
-
-    def measure(self):
-        if self.engine.state == 'measuring': return
-        if m.PS5.exists(): m.PS5.unlink()
-        if not messagebox.askokcancel(APP, 'Measure both dials now? About 3 minutes.\n\n'
-                                           'Check first: Line In level as before, EQ and Dolby untouched, nothing in AUX.\n'
-                                           'The app tells you where to put each dial. Press Done (or Enter) after each step.'):
-            return
-        self.logbox.insert('end', '\n'); self.engine.measure(lambda ok: None)
-
-    def show_prompt(self, text, theta):
-        self.prompting = True
-        self.target = None; self.small_target = None
-        if isinstance(theta, tuple): self.target, self.small_target = theta
-        elif isinstance(theta, str): self.small_target = theta
-        elif theta is not None: self.target = float(theta)
-        import re
-        clean = re.sub(r',?\s*(then )?[Pp]ress Enter\.?', '', text).strip().rstrip(',.').strip() + '.'
-        self.prompt_lbl.config(text=clean + '\nThen press Done (or Enter).')
-        self.prompt_box.pack(fill='x', pady=(0, 10), after=self.msg_lbl)
-        self.show()
-
-    def answer(self):
-        if not self.prompting: return
-        self.prompting = False; self.prompt_box.pack_forget()
-        self.target = None; self.small_target = None
-        self.engine.answer.set()
-
-    def cancel_measure(self):
-        self.engine.cancel = True; self.engine.answer.set()
-        self.prompting = False; self.prompt_box.pack_forget(); self.target = self.small_target = None
-
-    def after_measure(self, ok):
-        self.prompting = False; self.prompt_box.pack_forget(); self.target = self.small_target = None
-        self.refresh_profile(); self.check()
-        if ok and self.cal and self.cal.get('dual') and not m.MODES.exists(): self.pick_outputs()
-        if self.cal: self.engine.start()
-
-    def pick_outputs(self):
-        try:
-            devs = m.render_devices(m.win_api())
-        except Exception as e:
-            messagebox.showerror(APP, f'Could not list the playback devices: {e}'); return
-        names = [n for _, n, _ in devs]
-        bad = [n for n in names if 'mixamp' in n.casefold()]
-        good = [n for n in names if n not in bad]
-        w = tk.Toplevel(self.root); w.title('Pick outputs'); w.configure(bg=BG); w.transient(self.root); w.grab_set()
-        tk.Label(w, text='Headset mode plays on:', bg=BG, font=self.font).grid(row=0, column=0, sticky='w', padx=12, pady=(12, 2))
-        h = ttk.Combobox(w, values=good, width=52, state='readonly'); h.grid(row=1, column=0, padx=12)
-        tk.Label(w, text='Speaker mode plays on (front headphone jack):', bg=BG, font=self.font).grid(row=2, column=0, sticky='w', padx=12, pady=(10, 2))
-        s = ttk.Combobox(w, values=good, width=52, state='readonly'); s.grid(row=3, column=0, padx=12)
-        cur = json.loads(m.MODES.read_text()) if m.MODES.exists() else {}
-        def pre(box, key, guess):
-            name = cur.get(key, {}).get('name')
-            if name in good: box.set(name); return
-            for g in guess:
-                hit = [n for n in good if g in n]
-                if hit: box.set(hit[0]); return
-        pre(h, 'headset', ['A50 Game', 'A50']); pre(s, 'speakers', ['Speakers (Realtek'])
-        tk.Label(w, text='MixAmp devices are hidden on purpose: the MixAmp only carries the measuring tones.',
-                 bg=BG, fg=MUTED, font=('Segoe UI', 9)).grid(row=4, column=0, sticky='w', padx=12, pady=(8, 0))
-        def save():
-            if not h.get() or not s.get() or h.get() == s.get():
-                messagebox.showerror(APP, 'Pick two different outputs.', parent=w); return
-            ids = {n: i for i, n, _ in devs}
-            cfg = dict(headset=dict(id=ids[h.get()], name=h.get()), speakers=dict(id=ids[s.get()], name=s.get()))
-            m.MODES.write_text(json.dumps(cfg, indent=1)); log(f"Outputs saved: headset = {h.get()}; speakers = {s.get()}.")
-            w.destroy(); self.check()
-            if self.engine.state == 'running': self.engine.halt(); self.engine.start()
-        ttk.Button(w, text='Save', command=save).grid(row=5, column=0, sticky='e', padx=12, pady=12)
-
-    def backup(self):
-        path = filedialog.asksaveasfilename(title='Save backup', defaultextension='.zip',
-                                            initialfile=f"MixAmp-Backup-{time.strftime('%Y%m%d')}.zip", filetypes=[('Zip', '*.zip')])
-        if not path: return
-        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
-            for f in sorted(m.ROOT.glob('*.json')) + sorted(HERE.glob('MixAmp-Measure-*.json')):
-                z.write(f, f.name)
-        messagebox.showinfo(APP, f'Saved {path}.\nThe profile only fits this PC and MixAmp. On a new PC, measure again.')
-
-    def restore(self):
-        path = filedialog.askopenfilename(title='Restore backup', filetypes=[('Zip', '*.zip')])
-        if not path: return
-        keep = m.ROOT / ('before-restore-' + time.strftime('%Y%m%d-%H%M%S')); keep.mkdir(parents=True, exist_ok=True)
-        for f in m.ROOT.glob('*.json'): shutil.copy2(f, keep / f.name)
-        self.engine.halt()
-        with zipfile.ZipFile(path) as z:
-            for n in z.namelist():
-                if n.endswith('.json') and '/' not in n and '\\' not in n:
-                    (HERE if n.startswith('MixAmp-Measure-') else m.ROOT).joinpath(n).write_bytes(z.read(n))
-        log(f'Restored from {path}. Previous files kept in {keep.name}.')
-        self.refresh_profile(); self.check()
-        if self.cal: self.engine.start()
-
-    def guide(self):
-        w = tk.Toplevel(self.root); w.title('Set-up guide'); w.configure(bg='white'); w.geometry('720x700')
-        t = tk.Text(w, wrap='word', font=('Segoe UI', 10), bg='white', relief='flat', padx=16, pady=12)
-        sb = ttk.Scrollbar(w, command=t.yview); t.configure(yscrollcommand=sb.set)
-        sb.pack(side='right', fill='y'); t.pack(fill='both', expand=True)
-        t.tag_configure('h', font=('Segoe UI Semibold', 13), spacing1=10, spacing3=4)
-        t.tag_configure('warn', foreground=RED)
-        for kind, line in GUIDE:
-            t.insert('end', line + '\n', kind)
-        t.config(state='disabled')
-
-    # ------------------------------------------------------------ drawing
-    def reading(self):
-        """(mode, theta) of the big dial now, from the live reading; theta None if unreadable."""
-        a = m.CURRENT.get('audio'); cal = m.CURRENT.get('cal')
-        if a is None or cal is None: return None, None
-        det = a.detector; mode = getattr(det, 'mode', 'headset')
-        d = det.g if mode == 'headset' and hasattr(det, 'g') else det.v if hasattr(det, 'v') else det
-        att = getattr(d, 'att', None)
-        if att is None: return mode, None
-        k = cal['dual']['voice'] if mode == 'speakers' else cal
-        pairs = sorted(zip(k['knot_att'], k['knot_theta']))
-        import numpy as np
-        return mode, float(np.interp(att, [p for p, _ in pairs], [t for _, t in pairs]))
-
-    def draw(self):
-        c = self.cv; c.delete('all')
-        cx, cy, R = 190, 245, 100
-        c.create_rectangle(20, 10, 360, 590, fill='white', outline='#d9d9d9', width=2)
-        c.create_rectangle(152, 18, 228, 62, fill='#e30613', outline='')
-        c.create_text(190, 41, text='astro', fill='white', font=('Segoe UI Semibold', 16, 'italic'))
-        # power: white ring = PC mode
-        c.create_oval(32, 62, 72, 102, fill='#f7f7f7', outline='#bdbdbd', width=1)
-        c.create_oval(37, 67, 67, 97, outline='#ffffff', width=3)
-        c.create_oval(37, 67, 67, 97, outline='#cfcfcf', width=1)
-        c.create_text(52, 82, text='⏻', fill='#555', font=('Segoe UI Symbol', 12))
-        c.create_text(52, 116, text='ring white\n= PC mode', fill=MUTED, font=('Segoe UI', 7), justify='center')
-
-        mode, th = self.reading()
-        if m.PS5.exists(): mode = 'ps5'
-        cal = self.cal
-        ranges = []
-        if cal:
-            ranges.append(('headset', cal['theta_lo'], cal['theta_hi'], GREEN))
-            if cal.get('dual'):
-                v = cal['dual']['voice']; ranges.append(('speakers', v['theta_lo'], v['theta_hi'], BLUE))
-        # printed scale: 00 (9 o'clock) .. 50 (12) .. 100 (3 o'clock)
-        r1 = R + 30
-        c.create_arc(cx - r1, cy - r1, cx + r1, cy + r1, start=0, extent=180, style='arc', outline=DEAD, width=12)
-        for i, (name, lo, hi, col) in enumerate(ranges):
-            rr = r1 - 1 + (0 if i == 0 else 15)
-            active = (mode == name) or (mode is None and name == 'headset')
-            c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, start=hours_to_deg(hi), extent=30 * (hi - lo),
-                         style='arc', outline=col if active else '#a9c9b3' if name == 'headset' else '#a9bfdc',
-                         width=12 if i == 0 else 6)
-        for h, lab in ((0, '00'), (3, '50'), (6, '100')):
-            a_ = math.radians(hours_to_deg(h)); rr = r1 + 26
-            c.create_text(cx + rr * math.cos(a_), cy - rr * math.sin(a_), text=lab, fill=MUTED, font=('Segoe UI', 9))
-        for h, lab in ((.45, 'silent'), (5.6, 'no change')):
-            a_ = math.radians(hours_to_deg(h)); rr = r1 + 16
-            c.create_text(cx + rr * math.cos(a_), cy - rr * math.sin(a_), text=lab, fill='#9a9a9a', font=('Segoe UI', 7))
-        if ranges:
-            lo, hi = ranges[0][1], ranges[0][2]
-            for h, lab in ((lo, '0'), (hi, 'full')):
-                a_ = math.radians(hours_to_deg(h)); rr = r1 + 14
-                c.create_text(cx + rr * math.cos(a_), cy - rr * math.sin(a_), text=lab, fill=GREEN, font=('Segoe UI Semibold', 8))
-        c.create_oval(cx - R - 8, cy - R - 8, cx + R + 8, cy + R + 8, fill='#e9e9e9', outline='#c8c8c8')
-        c.create_oval(cx - R, cy - R, cx + R, cy + R, fill=FACE, outline='#7d7d7d')
-        if th is not None:
-            a_ = math.radians(hours_to_deg(th))
-            c.create_line(cx + .55 * R * math.cos(a_), cy - .55 * R * math.sin(a_), cx + .9 * R * math.cos(a_), cy - .9 * R * math.sin(a_),
-                          fill='#111', width=5, capstyle='round')
-        elif mode in ('headset', 'speakers'):
-            c.create_text(cx, cy, text='below 0 or\nno reading', fill='white', font=('Segoe UI', 9), justify='center')
-        if self.target is not None:
-            a_ = math.radians(hours_to_deg(self.target))
-            c.create_line(cx, cy, cx + (R + 40) * math.cos(a_), cy - (R + 40) * math.sin(a_), fill=AMBER, width=3, dash=(6, 4), arrow='last')
-            c.create_text(cx, cy + 30, text='set here: ' + m.clock(self.target), fill='white', font=('Segoe UI Semibold', 10))
-
-        # EQ and Dolby: leave alone
-        for x, icon in ((112, '▥'), (268, '🎧')):
-            c.create_oval(x - 20, 385, x + 20, 425, fill='#fafafa', outline='#888', width=2)
-            c.create_text(x, 405, text=icon, fill='#555', font=('Segoe UI Symbol', 12))
-            c.create_text(x, 437, text="don't press", fill=RED, font=('Segoe UI', 8))
-        c.create_text(190, 405, text='TR★', fill='#666', font=('Segoe UI Black', 13, 'italic'))
-
-        # small dial: Game side = headset, Voice side = speakers
-        sx, sy, sr = 190, 500, 34
-        c.create_arc(sx - sr - 10, sy - sr - 10, sx + sr + 10, sy + sr + 10, start=90, extent=135, style='arc', outline=GREEN, width=5)
-        c.create_arc(sx - sr - 10, sy - sr - 10, sx + sr + 10, sy + sr + 10, start=-45, extent=135, style='arc', outline=BLUE, width=5)
-        c.create_oval(sx - sr, sy - sr, sx + sr, sy + sr, fill=FACE, outline='#7d7d7d')
-        side = self.small_target or {'headset': 'game', 'speakers': 'voice'}.get(mode)
-        # Measuring: point at the real end stops (fully round), not just into each half.
-        ang = ({'game': 225, 'voice': -45, 'centre': 90} if self.small_target else {'game': 135, 'voice': 45, 'centre': 90}).get(side)
-        if ang is not None:
-            a_ = math.radians(ang)
-            c.create_line(sx + .3 * sr * math.cos(a_), sy - .3 * sr * math.sin(a_), sx + .85 * sr * math.cos(a_), sy - .85 * sr * math.sin(a_),
-                          fill=AMBER if self.small_target else '#111', width=4, capstyle='round')
-        if self.small_target in ('game', 'voice'):
-            c.create_text(sx, sy + 52, text='turn it FULLY to ' + self.small_target.upper() + ' (end stop)', fill=AMBER, font=('Segoe UI Semibold', 9))
-        c.create_text(sx - 78, sy, text='GAME\nheadset', fill=GREEN, font=('Segoe UI Semibold', 9), justify='center')
-        c.create_text(sx + 78, sy, text='VOICE\nspeakers', fill=BLUE, font=('Segoe UI Semibold', 9), justify='center')
-        c.create_text(190, 568, text='MIXAMP', fill='#777', font=('Segoe UI Semibold', 11))
-        if mode == 'ps5':
-            c.create_rectangle(30, 150, 350, 175, fill=BLUE, outline='')
-            c.create_text(190, 162, text='PS5 mode: tones off, speakers on the MixAmp jack', fill='white', font=('Segoe UI Semibold', 9))
-
+QSS = f"""
+QWidget#panel {{ background: {PANEL}; }}
+QLabel {{ color: {TEXT}; background: transparent; }}
+QPushButton {{ color: {TEXT}; background: #2B313A; border: 1px solid #3A424D; border-radius: 9px; padding: 9px 16px; }}
+QPushButton:hover {{ background: #353D48; }} QPushButton:pressed {{ background: #242A32; }}
+QPushButton:focus {{ border: 1px solid #C9D2DD; }} QPushButton:disabled {{ color: {FAINT}; background: #22272E; }}
+QPushButton#main {{ color: #14171B; background: #E9EDF2; border: 1px solid #E9EDF2; }}
+QPushButton#main:hover {{ background: #FFFFFF; }} QPushButton#main:focus {{ border: 1px solid #5B8DFF; }}
+QPushButton#quiet {{ background: transparent; border: 1px solid transparent; color: {SOFT}; padding: 9px 4px; }}
+QPushButton#quiet:hover {{ color: {TEXT}; }} QPushButton#quiet:focus {{ border: 1px solid #55606E; }}
+QComboBox {{ color: {TEXT}; background: #242A32; border: 1px solid #3A424D; border-radius: 9px; padding: 8px 12px; }}
+QComboBox:hover, QComboBox:focus {{ border-color: #6C7888; }} QComboBox::drop-down {{ border: 0; width: 26px; }}
+QComboBox QAbstractItemView {{ color: {TEXT}; background: #242A32; border: 1px solid #3A424D; selection-background-color: #3A4452; outline: 0; }}
+QTextBrowser, QPlainTextEdit {{ color: {SOFT}; background: transparent; border: 0; selection-background-color: #3F6FD8; }}
+QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: 0; }}
+QScrollBar:vertical {{ background: transparent; width: 9px; }} QScrollBar::handle:vertical {{ background: #3A424D; border-radius: 4px; min-height: 40px; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; height: 0; }}
+QMenu {{ color: {TEXT}; background: #242A32; border: 1px solid #3A424D; padding: 5px; }} QMenu::item {{ padding: 7px 26px 7px 14px; border-radius: 6px; }}
+QMenu::item:selected {{ background: #3A4452; }}
+"""
 
 GUIDE = [
     ('h', 'How it works'),
@@ -616,10 +49,10 @@ GUIDE = [
          'is inaudible, so the speakers stay silent.'),
     ('', 'Small dial on GAME: the big dial sets the A50 headset. Small dial on VOICE: Windows switches to the speakers '
          'and the big dial sets their volume.'),
-    ('', 'After each switch, turn the big dial down to 0 once (or through the current volume). Then it takes over. '
-         'It never jumps up.'),
+    ('', 'The dial always works, also right after a switch. If the dial and the volume disagree, the volume moves with '
+         'your hand, a little slower or faster, until the two meet. It never jumps up. Turning down to 0 always means 0.'),
     ('', 'Dead zones: below about 10 o\'clock the MixAmp is silent, so it reads as 0. Above about 2 o\'clock it stops '
-         'getting louder, so it reads as full. The picture shows the usable arc.'),
+         'getting louder, so it reads as full. The lights only cover the part that works.'),
     ('h', 'Wiring'),
     ('', '1. MixAmp USB to the PC. The ring around the power button must be white (PC mode).'),
     ('', '2. MixAmp headphone jack to the PC\'s rear MIC jack (the middle one). Use a plain 3.5 mm stereo cable, '
@@ -627,22 +60,23 @@ GUIDE = [
     ('', '3. AIWA speakers to the headphone jack on the FRONT of the PC case. Not the rear LINE OUT: the Realtek chip '
          'bleeds the MIC input into the rear output, and you would hear it. In Realtek Audio Console > Device advanced '
          'settings, keep "Make internal and external output devices playback two different streams" selected. '
-         'In Pick outputs, speakers = Realtek HD Audio 2nd output.'),
+         'On the Set-up page, speakers = Realtek HD Audio 2nd output.'),
     ('', '4. A50 base station on USB, in PC mode.'),
     ('', 'Both rear jacks on this board are black. Realtek Audio Console draws them pink and green.'),
     ('h', 'Realtek settings (once)'),
     ('', '1. Open Realtek Audio Console (Start menu).'),
     ('', '2. Set the MIC jack to Line In: on the main page, click the rear MIC jack in the picture and choose Line In.'),
-    ('', '3. Under Recording Devices, click Line In. Set Main Volume to 50. The app shows the current level under '
-         '"Check set-up". It must stay where it was when you measured.'),
+    ('', '3. Under Recording Devices, click Line In. Set Main Volume to 50. The Set-up page shows the current '
+         'level. It must stay where it was when you measured.'),
     ('', '4. Keep the format at 48000 Hz.'),
     ('h', 'Windows sound settings'),
     ('', 'Win + R, type mmsys.cpl. Default device: Headphones (A50 Game). Default communications device: '
          'Headset Earphone (A50 Voice). Never make the MixAmp the default device.'),
     ('h', 'First time on a PC'),
     ('', '1. Press "Measure the dials" and follow the picture. About 3 minutes.'),
-    ('', '2. Press "Pick outputs": headset = Headphones (A50 Game), speakers = Realtek HD Audio 2nd output.'),
-    ('', '3. That is all. The app starts with Windows and sits by the clock.'),
+    ('', '2. On the Set-up page, pick the outputs: headset = Headphones (A50 Game), speakers = Realtek HD Audio 2nd output.'),
+    ('', '3. That is all. The app starts with Windows and sits by the clock. When the PC is locked and silent, the test '
+         'tones stop, so the PC can go to sleep.'),
     ('h', 'Do not'),
     ('warn', '• Do not press the EQ or Dolby buttons. They change the test tones and the dial reads wrong. '
              'If you press one by accident, press it back.'),
@@ -650,44 +84,435 @@ GUIDE = [
     ('warn', '• Do not change the Line In level after measuring. If you do, measure again.'),
     ('h', 'USB dial'),
     ('', 'Tap: play/pause. Hold: next track. Double tap: lock the PC.'),
-    ('', 'Turn right: PS5 mode on. Turn left: PS5 mode off. (The PS5 mode button does the same.)'),
+    ('', 'Turn right: PS5 mode on. Turn left: PS5 mode off. (The PS5 mode switch in the app does the same.)'),
     ('h', 'PS5 mode'),
-    ('', 'To use the speakers with the PS5: 1. Turn the USB dial right (PS5 mode: the tones stop). 2. Unplug the cable '
-         'from the MixAmp headphone jack and plug the speakers in there instead. 3. Plug the PS5 controller into MixAmp '
+    ('', 'To use the speakers with the PS5: 1. Unplug the speakers from the front of the PC. PS5 mode comes on by itself and '
+         'the tones stop. 2. Swap the PC cable in the MixAmp headphone jack for the speakers. 3. Plug the PS5 controller into MixAmp '
          'AUX. The MixAmp is now a normal amp: its big dial is the speakers\' volume, with no PC in the way.'),
-    ('', 'To go back: speakers back into the PC\'s front jack, the PC cable back into the MixAmp headphone jack, '
-         'controller out of AUX (or switched off), then turn the USB dial left.'),
-    ('warn', '• Always switch PS5 mode on BEFORE plugging the speakers into the MixAmp. Otherwise they get the test tones.'),
+    ('', 'To go back: speakers back into the PC\'s front jack (PS5 mode goes off by itself), the PC cable back into the '
+         'MixAmp headphone jack, controller out of AUX or switched off.'),
+    ('', 'Backups: turn the USB dial right for on, left for off, or use the switch in the app. They always win.'),
+    ('warn', '• Wait for "PS5 mode on" before plugging the speakers into the MixAmp. Otherwise they get the test tones.'),
     ('h', 'New PC or new cable'),
     ('', 'Install with Install.cmd, restore your backup if you like, then measure again: a different PC changes the levels. '
          'A new cable of the same kind usually needs nothing. If the app warns that the background changed, measure again.'),
 ]
 
 
+def label(text='', style='Regular', px=15, col=TEXT, wrap=True):
+    w = QLabel(text); w.setFont(font(style, px)); w.setWordWrap(wrap); w.setStyleSheet(f'color: {col}'); w.setTextFormat(Qt.PlainText)
+    return w
+
+
+def button(text, call, name=''):
+    b = QPushButton(text); b.setObjectName(name); b.setFont(font('SemiBold' if name == 'main' else 'Medium', 14.5)); b.setCursor(Qt.PointingHandCursor)
+    b.clicked.connect(lambda *_: call()); return b
+
+
+def rule():
+    f = QFrame(); f.setFixedHeight(1); f.setStyleSheet(f'background: {LINE}'); return f
+
+
+class Ticker(QObject):
+    """One clock for everything that moves. It only runs while something does."""
+    def __init__(self):
+        super().__init__(); self.jobs = []; self.last = 0.
+        self.t = QTimer(self); self.t.setTimerType(Qt.PreciseTimer); self.t.timeout.connect(self.frame)
+
+    def wake(self):
+        if not self.t.isActive():
+            hz = QApplication.primaryScreen().refreshRate() or 60.
+            self.t.setInterval(max(6, int(1000 / max(60., hz)))); self.last = time.perf_counter(); self.t.start()
+
+    def frame(self):
+        now = time.perf_counter(); dt = min(.05, now - self.last); self.last = now
+        if not any([j(dt, now) for j in self.jobs]): self.t.stop()
+
+
+class KeyFocus:
+    """Shows the focus ring only when the keyboard put it there."""
+    ring = False
+    def focusInEvent(self, e): self.ring = e.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason); super().focusInEvent(e); self.update()
+    def focusOutEvent(self, e): self.ring = False; super().focusOutEvent(e); self.update()
+
+
+class Switch(KeyFocus, QAbstractButton):
+    def __init__(self, tick, colour):
+        super().__init__(); self.setCheckable(True); self.setFixedSize(52, 30); self.setCursor(Qt.PointingHandCursor); self.setFocusPolicy(Qt.TabFocus)
+        self.x = D.Spring(0., 24.); self.colour = colour; self.tick = tick; tick.jobs.append(self.step)
+    def step(self, dt, now):
+        if self.x.x == self.x.to: return False
+        r = self.x.step(dt); self.update(); return r
+    def put(self, on):
+        self.blockSignals(True); self.setChecked(bool(on)); self.blockSignals(False)
+        if self.x.to != float(bool(on)): self.x.to = float(bool(on)); self.tick.wake()
+    def nextCheckState(self):
+        super().nextCheckState(); self.x.to = float(self.isChecked()); self.tick.wake()
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); t = max(0., min(1., self.x.x)); a, b = QColor('#343B45'), QColor(self.colour)
+        col = QColor.fromRgbF(*[u + (v - u) * t for u, v in zip(a.getRgbF()[:3], b.getRgbF()[:3])])
+        if not self.isEnabled(): p.setOpacity(.4)
+        p.setPen(QPen(QColor('#C9D2DD'), 1.5) if self.ring else Qt.NoPen); p.setBrush(col); p.drawRoundedRect(QRectF(1, 1, 50, 28), 14, 14)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(0, 0, 0, 60)); p.drawEllipse(QPointF(15 + 22 * t, 16.2), 11, 11); p.setBrush(QColor('#F4F6F9')); p.drawEllipse(QPointF(15 + 22 * t, 15), 11, 11)
+
+
+class Tabs(KeyFocus, QWidget):
+    picked = Signal(int)
+    def __init__(self, tick, names):
+        super().__init__(); self.names = names; self.i = 0; self.setFixedHeight(46); self.setCursor(Qt.PointingHandCursor); self.setFocusPolicy(Qt.TabFocus)
+        self.f = font('Medium', 15); self.x = D.Spring(0., 24.); self.w = D.Spring(0., 24.); self.tick = tick; tick.jobs.append(self.step); self.place(True)
+    def boxes(self):
+        from PySide6.QtGui import QFontMetricsF
+        fm = QFontMetricsF(self.f); x = 0.; out = []
+        for n in self.names: w = fm.horizontalAdvance(n); out.append((x, w)); x += w + 28
+        return out
+    def place(self, now=False):
+        x, w = self.boxes()[self.i]; self.x.to, self.w.to = x, w
+        if now: self.x.x, self.w.x = x, w
+        self.tick.wake()
+    def step(self, dt, now):
+        if self.x.x == self.x.to and self.w.x == self.w.to: return False
+        a = self.x.step(dt); b = self.w.step(dt); self.update(); return a or b
+    def go(self, i):
+        if i != self.i: self.i = i; self.place(); self.update(); self.picked.emit(i)
+    def mousePressEvent(self, e):
+        for i, (x, w) in enumerate(self.boxes()):
+            if x - 14 <= e.position().x() <= x + w + 14: self.go(i)
+    def keyPressEvent(self, e):
+        d = {Qt.Key_Left: -1, Qt.Key_Right: 1}.get(e.key())
+        if d: self.go(max(0, min(len(self.names) - 1, self.i + d)))
+        else: super().keyPressEvent(e)
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing); p.setFont(self.f)
+        for i, (x, w) in enumerate(self.boxes()): p.setPen(QColor(TEXT if i == self.i else SOFT)); p.drawText(QRectF(x, 4, w + 4, 32), Qt.AlignLeft | Qt.AlignVCenter, self.names[i])
+        p.fillRect(QRectF(0, 45, self.width(), 1), QColor(LINE)); p.setPen(Qt.NoPen); p.setBrush(QColor(TEXT)); p.drawRoundedRect(QRectF(self.x.x, 43, self.w.x, 3), 1.5, 1.5)
+        if self.ring: x, w = self.boxes()[self.i]; p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor('#55606E'), 1)); p.drawRoundedRect(QRectF(max(.5, x - 6), 6.5, w + 11, 29), 7, 7)
+
+
+class Picker(QComboBox):
+    def wheelEvent(self, e): e.ignore()
+    def paintEvent(self, e):
+        super().paintEvent(e); p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); x, y = self.width() - 19, self.height() / 2
+        p.setPen(QPen(QColor(SOFT), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); p.drawPolyline([QPointF(x - 4.5, y - 2), QPointF(x, y + 2.5), QPointF(x + 4.5, y - 2)])
+
+
+class Mark(QWidget):
+    def __init__(self, kind):
+        super().__init__(); self.kind = kind; self.setFixedSize(26, 26)
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); col = QColor({'ok': LIGHT['headset'], 'warn': LIGHT['speakers'], 'bad': LIGHT['target']}[self.kind])
+        bg = QColor(col); bg.setAlphaF(.16); p.setPen(Qt.NoPen); p.setBrush(bg); p.drawEllipse(QRectF(1, 1, 24, 24)); icon(p, self.kind, QPointF(13, 13), 17, col, 2.4)
+
+
+class Link(QObject):
+    """The pipe to mixamp_host.py. Restarts it if it ever stops."""
+    event = Signal(dict)
+    def __init__(self):
+        super().__init__(); self.proc = None; self.closing = False; self.dead = False
+    def start(self):
+        env = dict(os.environ, PYTHONUTF8='1', PYTHONUNBUFFERED='1')
+        self.proc = subprocess.Popen([sys.executable, str(HERE / 'mixamp_host.py')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     cwd=str(HERE), env=env, creationflags=0x08000000 if os.name == 'nt' else 0)
+        self.err = []
+        def errors(pr=self.proc):
+            for raw in pr.stderr: self.err = (self.err + [raw.decode('utf-8', 'replace').rstrip()])[-6:]
+        def read(pr=self.proc):
+            for raw in pr.stdout:
+                try: self.event.emit(json.loads(raw))
+                except ValueError: pass
+            pr.wait(); time.sleep(.2)
+            if not self.closing: self.event.emit(dict(t='gone', text=' / '.join(self.err[-2:])))
+        for f in (errors, read): threading.Thread(target=f, daemon=True).start()
+    def send(self, c, **k):
+        k['c'] = c
+        try: self.proc.stdin.write((json.dumps(k) + '\n').encode()); self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError): pass
+    def close(self):
+        self.closing = True; self.send('quit')
+        try: self.proc.stdin.close(); self.proc.wait(6)
+        except Exception:
+            try: self.proc.kill()
+            except Exception: pass
+
+
+class Window(QWidget):
+    def __init__(self, link):
+        super().__init__(); self.link = link; self.setObjectName('panel'); self.setWindowTitle(APP); self.setMinimumSize(1000, 660); self.resize(1120, 850)
+        self.set = QSettings(APP, APP); self.tick = Ticker(); self.model = D.Model(); self.pop = mixamp_popup.Popup(self.model)
+        self.st = dict(state='starting', mode=None, msg='', ps5=False, level=None, held=False, wait=False, knob='USB dial: starting'); self.first = True; self.outs = None; self.measuring = False
+        self.anchor = None; self.ask_until = 0.; self.armed = False; self.quiet = 0.; self.fails = []; self.asked_quit = False; self.told = None
+        self.dial = D.Dial(self.model); self.dial.setFocusPolicy(Qt.ClickFocus); self.dial.setFocus(); self.dial.hint.connect(lambda t: self.note(t, None)); side = QWidget(); side.setObjectName('panel'); side.setFixedWidth(436)
+        row = QHBoxLayout(self); row.setContentsMargins(0, 0, 0, 0); row.setSpacing(0); row.addWidget(self.dial, 1); row.addWidget(side)
+        col = QVBoxLayout(side); col.setContentsMargins(34, 20, 34, 22); col.setSpacing(0)
+        self.tabs = Tabs(self.tick, ['Control', 'Set-up', 'Guide', 'Activity']); col.addWidget(self.tabs); self.pages = QStackedWidget(); col.addWidget(self.pages, 1)
+        self.toast = label('', 'Medium', 14); self.toast.setVisible(False); col.addWidget(self.toast); self.toast_t = QTimer(self); self.toast_t.setSingleShot(True); self.toast_t.timeout.connect(self.toast.hide)
+        for f in (self.page_control, self.page_setup, self.page_guide, self.page_log, self.page_measure): self.pages.addWidget(f())
+        self.tabs.picked.connect(self.go); self.tick.jobs.append(self.animate)
+        link.event.connect(self.on)
+        self.tray = QSystemTrayIcon(QIcon(str(HERE / 'mixamp.png')), self); self.tray.setToolTip(APP); menu = self.menu = QMenu(); menu.setFont(font('Medium', 14))
+        a = QAction('Open', menu); a.triggered.connect(self.front); menu.addAction(a)
+        self.ps5_act = QAction('PS5 mode', menu); self.ps5_act.setCheckable(True); self.ps5_act.triggered.connect(lambda on: link.send('ps5', on=bool(on))); menu.addAction(self.ps5_act)
+        menu.addSeparator(); a = QAction('Quit', menu); a.triggered.connect(self.quit); menu.addAction(a)
+        self.tray.setContextMenu(menu); self.tray.activated.connect(lambda r: self.front() if r in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None); self.tray.show()
+        for k in ('Return', 'Enter'): QShortcut(QKeySequence(k), self, activated=self.enter)
+        self.refresh()
+
+    # ---------------------------------------------------------------- pages
+    def setting(self, title, text, colour, call):
+        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 17, 0, 17); h.setSpacing(18); v = QVBoxLayout(); v.setSpacing(4)
+        a = label(title, 'SemiBold', 16); b = label(text, 'Regular', 14, SOFT); v.addWidget(a); v.addWidget(b); h.addLayout(v, 1)
+        s = Switch(self.tick, colour); s.setAccessibleName(title); s.clicked.connect(call); h.addWidget(s, 0, Qt.AlignVCenter); return w, s, b
+
+    def page_control(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 30, 0, 0); v.setSpacing(0)
+        self.title = label('', 'Wide', 32); self.sub = label('', 'Regular', 15.5, SOFT); self.sub.setMinimumHeight(102); self.sub.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        v.addWidget(self.title); v.addSpacing(10); v.addWidget(self.sub); v.addSpacing(14)
+        a, self.sw_ps5, _ = self.setting('PS5 mode', 'Switches itself when you move the speaker plug. This switch and the USB dial still work.', LIGHT['ps5'], lambda on: self.link.send('ps5', on=bool(on)))
+        b, self.sw_run, _ = self.setting('Volume control', 'Reads the big dial and sets the volume.', LIGHT['headset'], lambda on: self.link.send('start' if on else 'stop'))
+        c, self.sw_pop, _ = self.setting('Popups', 'Short messages over your game when you switch, reach 0, or something stops working.', '#C4CCD6', lambda on: self.set.setValue('popups', bool(on)))
+        self.sw_pop.put(self.set.value('popups', True, type=bool))
+        for x in (a, b, c): v.addWidget(rule()); v.addWidget(x)
+        v.addWidget(rule()); v.addStretch(1); self.knob = label('', 'Regular', 14, SOFT); v.addWidget(self.knob); return w
+
+    def page_setup(self):
+        out = QScrollArea(); out.setWidgetResizable(True); out.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff); w = QWidget(); out.setWidget(w)
+        v = QVBoxLayout(w); v.setContentsMargins(0, 24, 8, 0); v.setSpacing(0)
+        self.checks = QVBoxLayout(); self.checks.setSpacing(16); v.addLayout(self.checks); v.addSpacing(20)
+        self.b_measure = button('Measure the dials', self.ask_measure, 'main'); v.addWidget(self.b_measure); v.addSpacing(24); v.addWidget(rule()); v.addSpacing(18)
+        self.boxes = {}
+        for side, text in (('headset', 'Headset plays on'), ('speakers', 'Speakers play on (front headphone jack)')):
+            v.addWidget(label(text, 'Medium', 14, SOFT)); v.addSpacing(6); b = Picker(); b.setFont(font('Regular', 14)); b.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon); b.setAccessibleName(text)
+            b.setFocusPolicy(Qt.StrongFocus); b.activated.connect(self.outs_changed); self.boxes[side] = b; v.addWidget(b); v.addSpacing(12)
+        self.b_outs = button('Save outputs', self.save_outputs); self.b_outs.setEnabled(False); h = QHBoxLayout(); h.addWidget(self.b_outs); h.addStretch(1); v.addLayout(h); v.addSpacing(20); v.addWidget(rule()); v.addSpacing(14)
+        h = QHBoxLayout(); h.setSpacing(10); h.addWidget(button('Back up my data', self.backup)); h.addWidget(button('Restore data', self.restore)); h.addStretch(1); h.addWidget(button('Quit', self.quit, 'quiet')); v.addLayout(h); v.addStretch(1)
+        return out
+
+    def page_guide(self):
+        t = QTextBrowser(); t.setFont(font('Regular', 14.5)); t.document().setDocumentMargin(0); t.setViewportMargins(0, 22, 10, 0)
+        s = ''
+        for k, line in GUIDE:
+            line = html.escape(line)
+            if k == 'h': s += f'<p style="margin:20px 0 6px 0; font-family:\'MixAmp Wide\'; font-size:19px; color:{TEXT}">{line}</p>'
+            else: s += f'<p style="margin:0 0 9px 0; line-height:118%; color:{"#FF9DB2" if k == "warn" else "#B4BCC7"}">{line}</p>'
+        t.setHtml(s); return t
+
+    def page_log(self):
+        self.logbox = QPlainTextEdit(); self.logbox.setReadOnly(True); self.logbox.setFont(font('Regular', 13.5)); self.logbox.setMaximumBlockCount(800); self.logbox.setViewportMargins(0, 20, 0, 0); return self.logbox
+
+    def page_measure(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 34, 0, 0); v.setSpacing(0)
+        self.m_title = label('', 'Wide', 27); self.m_text = label('', 'Regular', 17, '#C9D0D9'); self.m_note = label('', 'Regular', 14, SOFT)
+        self.b_done = button('Done', self.answer, 'main'); self.b_cancel = button('Cancel', self.cancel); self.b_done.setMinimumWidth(130)
+        v.addWidget(self.m_title); v.addSpacing(14); v.addWidget(self.m_text); v.addSpacing(26); h = QHBoxLayout(); h.setSpacing(10); h.addWidget(self.b_done); h.addWidget(self.b_cancel); h.addStretch(1); v.addLayout(h); v.addSpacing(26); v.addWidget(self.m_note); v.addStretch(1); return w
+
+    def go(self, i):
+        if self.measuring and i == 0: i = 4
+        self.pages.setCurrentIndex(i)
+        if i == 1: self.link.send('check'); self.link.send('devices')
+
+    # ---------------------------------------------------------------- measuring
+    def ask_measure(self):
+        self.measuring = 'ask'; self.tabs.go(0); self.pages.setCurrentIndex(4)
+        self.m_title.setText('Measure both dials'); self.m_text.setText('This takes about 3 minutes. The picture shows where to put each dial. Press Done after each step.')
+        self.m_note.setText('Before you start: leave the Line In level as it is, do not touch EQ or Dolby, and unplug anything in AUX.'); self.b_done.setText('Start'); self.b_done.setEnabled(True); self.b_done.setFocus()
+
+    def enter(self):
+        if self.pages.currentIndex() == 4 and self.b_done.isEnabled() and not self.b_cancel.hasFocus(): self.answer()
+        elif isinstance(self.focusWidget(), QAbstractButton): self.focusWidget().click()
+
+    def answer(self):
+        if self.measuring == 'ask': self.measuring = 'on'; self.link.send('measure'); self.m_note.setText(''); self.m_title.setText('Getting ready'); self.m_text.setText('')
+        else: self.link.send('answer'); self.m_title.setText('Listening'); self.m_text.setText('Keep your hands off the dials.')
+        self.b_done.setText('Done'); self.b_done.setEnabled(False)
+
+    def cancel(self):
+        if self.measuring == 'on': self.link.send('cancel'); self.m_title.setText('Stopping'); self.m_text.setText(''); self.b_done.setEnabled(False)
+        else: self.end_measure()
+
+    def end_measure(self):
+        self.measuring = False; self.model.set_target(None, None); self.pages.setCurrentIndex(self.tabs.i); self.tick.wake()
+
+    # ---------------------------------------------------------------- actions
+    def outs_changed(self, *_):
+        a, b = (self.boxes[s].currentText() for s in ('headset', 'speakers')); self.b_outs.setEnabled(bool(a and b and a != b))
+        if a and a == b: self.note('Pick two different outputs.', True)
+    def save_outputs(self): self.b_outs.setEnabled(False); self.link.send('outputs', **{s: self.boxes[s].currentText() for s in self.boxes}); self.note('Outputs saved.')
+    def backup(self):
+        p, _ = QFileDialog.getSaveFileName(self, 'Save backup', str(Path.home() / f"MixAmp-Backup-{time.strftime('%Y%m%d')}.zip"), 'Zip (*.zip)')
+        if p: self.link.send('backup', path=p)
+    def restore(self):
+        p, _ = QFileDialog.getOpenFileName(self, 'Restore backup', str(Path.home()), 'Zip (*.zip)')
+        if p: self.link.send('restore', path=p)
+    def note(self, text, bad=False):
+        self.toast.setText(text); self.toast.setStyleSheet(f"color: {SOFT if bad is None else LIGHT['target'] if bad else LIGHT['headset']}; padding-top: 12px"); self.toast.show(); self.toast_t.start(7000 if bad else 4000)
+    def front(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized); self.show(); self.raise_(); self.activateWindow(); self.tick.wake()
+    def quit(self):
+        self.asked_quit = True; self.hide(); self.pop.hide(); self.tray.hide(); self.link.close(); QApplication.quit()
+    def closeEvent(self, e):
+        if self.asked_quit: return e.accept()
+        e.ignore()
+        if QSystemTrayIcon.isSystemTrayAvailable(): self.hide()
+        else: self.showMinimized()
+    def showEvent(self, e):
+        if os.name == 'nt':                              # dark title bar, same colour as the panel
+            try:
+                h = ctypes.c_void_p(int(self.winId())); dwm = ctypes.windll.dwmapi
+                for a, v in ((20, 1), (35, 0x241F1B), (36, 0xF4F0ED)): x = ctypes.c_int(v); dwm.DwmSetWindowAttribute(h, a, ctypes.byref(x), 4)
+            except Exception: pass
+        self.tick.wake()
+
+    # ---------------------------------------------------------------- events from the host
+    def on(self, e):
+        k = e['t']; now = time.perf_counter(); m = self.model
+        if k == 'dial':
+            was = (m.theta.to, m.th is None, m.bottom); m.set_theta(e['th'], now)
+            if was != (m.theta.to, m.th is None, m.bottom): self.tick.wake(); was[2] == m.bottom or self.refresh()
+        elif k == 'state': self.state(e)
+        elif k == 'log':
+            self.logbox.appendPlainText(e['text'])
+            if self.measuring == 'on': self.m_note.setText(e['text'][:400])
+        elif k == 'setup': self.setup(e)
+        elif k == 'devices':
+            for s, b in self.boxes.items():
+                keep = (self.outs or {}).get(s) or next((n for g in (['A50 Game', 'A50'] if s == 'headset' else ['2nd output', 'Speakers (Realtek']) for n in e['names'] if g in n), None)
+                b.clear(); b.addItems(e['names']); b.setCurrentIndex(b.findText(keep) if keep else -1)
+            if not self.outs: self.outs_changed()
+        elif k == 'prompt':
+            t = e['theta']; big = small = None
+            if isinstance(t, list): big, small = t
+            elif isinstance(t, str): small = t
+            elif t is not None: big = float(t)
+            text = re.sub(r',?\s*(then )?[Pp]ress Enter\.?', '', e['text']).strip().rstrip(',.').strip() + '.'
+            self.measuring = 'on'; m.set_target(big, small); self.m_title.setText('Set the dial'); self.m_text.setText(text); self.b_done.setText('Done'); self.b_done.setEnabled(True)
+            self.tabs.go(0); self.pages.setCurrentIndex(4); self.b_done.setFocus()
+            if not self.isActiveWindow(): self.front()
+            self.tick.wake()
+        elif k == 'measured':
+            self.end_measure(); self.link.send('after'); self.note('Dials measured.' if e['ok'] else 'Not measured. Your saved measurements are unchanged.', not e['ok'])
+            if e['ok'] and not self.outs: self.tabs.go(1)
+        elif k == 'note': self.note(e['text'], e.get('bad', False))
+        elif k == 'fatal': self.link.closing = True; self.st.update(state='broken', msg=e['text']); self.refresh(); self.front()
+        elif k == 'gone':
+            self.logbox.appendPlainText('The control part stopped. Restarting it. ' + e['text']); self.fails = [t for t in self.fails if now - t < 60] + [now]; m.live = False
+            if self.measuring: self.end_measure()
+            self.st.update(state='starting', msg='Restarting.')
+            if len(self.fails) > 4: self.st.update(state='broken', msg='The control part keeps stopping. The Activity page shows why.')
+            else: QTimer.singleShot(1500, self.link.start)
+            self.refresh(); self.tick.wake()
+
+    def setup(self, e):
+        while self.checks.count():
+            w = self.checks.takeAt(0).widget()
+            if w: w.deleteLater()
+        for kind, title, text in e['items']:
+            w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(14); h.addWidget(Mark(kind), 0, Qt.AlignTop); v = QVBoxLayout(); v.setSpacing(3)
+            v.addWidget(label(title, 'SemiBold', 15.5)); v.addWidget(label(text, 'Regular', 14, SOFT)); h.addLayout(v, 1); self.checks.addWidget(w)
+        self.outs = e['outputs']; self.model.set_profile(e['profile'])
+        if self.first and not e['profile']: self.tabs.go(1); self.front()
+        self.dial.prep = ['headset', 'speakers', 'ps5'] if self.dial.amp else []; QTimer.singleShot(300, self.dial.warm); QTimer.singleShot(900, self.pop.warm)
+        self.dial.update(); self.tick.wake(); self.refresh()
+
+    def state(self, e):
+        old = self.st; self.st = e; m = self.model; ps5 = e['ps5']; mode = 'ps5' if ps5 else e['mode'] if e['mode'] in ('headset', 'speakers') else None
+        was = (m.mode, m.live, m.waiting)
+        if mode: m.set_mode(mode)
+        m.live = e['state'] == 'running' and mode is not None; m.level = e['level']; m.held = e['held']; m.wait = bool(e.get('wait')) and mode != 'ps5'
+        now = time.perf_counter(); pop = self.pop if self.sw_pop.isChecked() else None; low = m.level is not None and m.level < .3; new = was[0] != m.mode or not was[1]
+        if m.live and m.held and not new and (was[2] or old.get('gap') and not e.get('gap') and not low):      # the dial and the volume met
+            m.catch()
+            if was[2]:
+                self.armed = not low; self.quiet = now + 2.2
+                if pop: pop.synced()
+        if m.waiting and not was[2] and not new: self.ask_until = now + 4.      # turned right up, and it cannot go further
+        bad, was_bad = e.get('trouble'), old.get('trouble')
+        if bad and bad != was_bad:
+            self.told = bad; self.quiet = now + 8.
+            if pop: pop.trouble(bad, e.get('line'))
+        elif not bad and self.told and (ps5 or m.live and m.level is not None):
+            if pop and not ps5 and not (e.get('msg') or '').startswith(('No clear', 'Starting')): pop.fixed(); self.quiet = now + 2.4
+            self.told = None
+        if self.first and ps5 and pop: QTimer.singleShot(2500, lambda: self.model.mode == 'ps5' and self.model.live and pop.ps5(True, still=True))
+        gone = lambda s: not s.get('ps5') and not s.get('auto') and str(s.get('msg') or '').startswith('Speakers not plugged in')
+        if gone(e) and not gone(old) and pop: pop.mode('speakers', missing=True); self.quiet = now + 4.5
+        if not self.first:
+            if ps5 != old.get('ps5'):
+                if pop: pop.ps5(ps5, auto=bool(e.get('auto')))
+                self.quiet = now + 4.5
+            elif mode in ('headset', 'speakers') and m.live and was[1] and was[0] in ('headset', 'speakers') and new:
+                if pop: pop.mode(mode)
+                self.ask_until = now + 4.; self.quiet = now + 1.7
+            elif m.live and m.held and mode != 'ps5':
+                if low and self.armed and now > self.quiet:                # turned right down
+                    self.armed = False
+                    if pop: pop.zero()
+                elif not low:
+                    self.armed = self.armed or m.level > 1.5
+                    if isinstance(self.pop.scene, mixamp_popup.Zero): self.pop.leave(.12)
+        if new or not m.waiting: self.anchor = None
+        self.first = False
+        self.refresh(); self.tick.wake()
+
+    def nudge(self, now):
+        """Out of step: say so right after a switch, or when the dial is turned and nothing happens."""
+        m = self.model; asked = now < self.ask_until
+        if not m.waiting: return asked
+        at = m.theta.to
+        if self.anchor is None: self.anchor = at
+        turned = abs(at - self.anchor) > .14
+        if turned: self.anchor = at
+        if self.sw_pop.isChecked() and now > self.quiet and (turned or asked): self.pop.sync(6. if asked else 4.); self.ask_until = 0.
+        return now < self.ask_until
+
+    def refresh(self):
+        s = self.st; run = s['state'] == 'running'; mode = s['mode']; msg = s['msg']
+        if s['state'] == 'broken': t, u = 'Not working', msg
+        elif s['ps5']: t, u = 'PS5 mode', 'Speakers in the MixAmp headphone jack. The big dial is their volume.\nTo go back: plug the speakers back into the PC, and the PC cable into the MixAmp.'
+        elif s['state'] == 'measuring': t, u = 'Measuring', ''
+        elif s['state'] == 'starting': t, u = 'Starting', msg
+        elif not run: t, u = ('Volume control off', 'Turn it on below to use the big dial.') if self.model.has_profile else ('Set-up needed', 'Follow the Guide, then measure the dials on the Set-up page.')
+        elif s.get('trouble'): t, u = mixamp_popup.Trouble(self.pop, s['trouble'], s.get('line')).words(); u += '.' if not u.endswith('?') else ''
+        elif mode == 'paused': t, u = 'Paused', re.sub(r'^Paused: ', '', msg) + '\nTrying again by itself.'
+        elif mode == 'rest': t, u = 'Resting', msg
+        elif msg.startswith('Speakers not plugged in'): t, u = 'Speakers not plugged in', msg.split('. ', 1)[1]
+        elif mode in ('headset', 'speakers'):
+            t = D.NAME[mode]; other = 'Turn the small dial to Voice for the speakers.' if mode == 'headset' else 'Turn the small dial to Game for the headset.'
+            if s['held'] and s.get('gap'): u = f"The dial and the {'headset' if mode == 'headset' else 'speakers'} were at different volumes. They meet as you turn.\n{other}"
+            elif s['held']: u = f"The big dial sets the {'A50' if mode == 'headset' else 'speakers'}.\n{other}"
+            elif self.model.waiting: u = 'Now turn the big dial up. It takes over from 0.' if self.model.bottom else f"The big dial and the {'headset' if mode == 'headset' else 'speakers'} don't match yet.\nTurn the dial down to 0, then up to where you want it."
+            else: u = msg
+        else: t, u = 'Starting', msg
+        self.title.setText(t); self.sub.setText(u); self.sw_ps5.put(s['ps5']); self.sw_run.put(run); self.sw_run.setEnabled(s['state'] in ('running', 'stopped')); self.sw_ps5.setEnabled(s['state'] in ('running', 'stopped'))
+        self.ps5_act.setChecked(bool(s['ps5'])); self.knob.setText(s['knob'].replace('USB dial: ready (turn right = PS5 on, left = off)', 'USB dial ready. Turn right for PS5 mode, left to leave it.'))
+
+    def animate(self, dt, now):
+        busy = self.model.step(dt, now)
+        if self.isVisible() and not self.isMinimized(): self.dial.update()
+        more = self.nudge(now); shown = self.pop.tick(dt, now)
+        return shown or more or (busy and self.isVisible() and not self.isMinimized())
+
+
 def main():
     background = '--background' in sys.argv
-    LOGFILE.parent.mkdir(parents=True, exist_ok=True)
     if os.name == 'nt':
-        k = ctypes.WinDLL('kernel32', use_last_error=True)
-        k.CreateMutexW.restype = ctypes.c_void_p
-        k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
-        if not k.CreateMutexW(None, 0, r'Local\MixAmpKnobController') or ctypes.get_last_error() == 183:
-            if not background:
-                r = tk.Tk(); r.withdraw(); messagebox.showinfo(APP, 'MixAmp Control is already running (icon by the clock), '
-                                                               'or the old MixAmp script is still open. Close it first.')
-            os._exit(0)
-    m.log = log
-    try:
-        m.deps(True)
-    except Exception as e:
-        r = tk.Tk(); r.withdraw(); messagebox.showerror(APP, f'Missing parts: {e}\nRun Install.cmd again.'); os._exit(1)
-    root = tk.Tk()
-    try: root.iconbitmap(default=str(HERE / 'mixamp.ico'))
-    except tk.TclError: pass
-    AppWindow(root, background)
-    root.mainloop()
-    os._exit(0)
+        try: ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('MixAmpControl')   # own taskbar icon
+        except Exception: pass
+    app = QApplication(sys.argv); app.setApplicationName(APP); app.setQuitOnLastWindowClosed(False); app.setWindowIcon(QIcon(str(HERE / 'mixamp.ico')))
+    sock = QLocalSocket(); sock.connectToServer('MixAmpControl')
+    if sock.waitForConnected(300):                       # already running: bring that window forward
+        if not background: sock.write(b'show'); sock.waitForBytesWritten(500)
+        return
+    QLocalServer.removeServer('MixAmpControl'); srv = QLocalServer(); srv.listen('MixAmpControl')
+    for f in sorted((HERE / 'fonts').glob('*.ttf')): QFontDatabase.addApplicationFont(str(f))
+    app.setStyleSheet(QSS); link = Link(); w = Window(link)
+    def hello():
+        c = srv.nextPendingConnection(); c.readyRead.connect(lambda: w.front())
+    srv.newConnection.connect(hello)
+    link.start()
+    if not background: w.show()
+    app.exec()
 
 
 if __name__ == '__main__':
     main()
+    os._exit(0)
