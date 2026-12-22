@@ -12,7 +12,7 @@ Small Game/Voice dial: Game side = headset (big dial sets the A50), Voice side =
 switches the default output and sets the speakers' own volume. Nothing else is written:
 no master volume of other devices, no input gain, no routing of apps, no USB knob settings.
 """
-import sys, os, re, json, time, ctypes, subprocess, shutil, argparse, collections
+import sys, os, re, json, math, time, ctypes, subprocess, shutil, argparse, collections
 from pathlib import Path
 from contextlib import contextmanager
 from threading import Lock
@@ -62,10 +62,20 @@ SWITCH_S = .35         # readings ignored for this long after a mode change (out
 MODES = ROOT / "modes.json"
 PS5 = ROOT / "ps5.on"  # present = PS5 mode: tones off, Line In played straight to the speakers
 ZERO_SYNC = not LOWTONES  # the big dial at 0 always takes over (regression tests keep the old rule)
+NEAR = .80             # already in step: at rest, the dial would set this volume or the very next one
+NEAR_WHEEL = .60       # the same after the A50's own wheel moved it, so one click of the wheel is never undone
+CARRY_S = 1.           # after a stutter this short, a dial that was in control stays in control
+OFF_0 = .95            # clearly turned up from 0
+LEAST, SLOW, FAST = .4, .6, 1.5   # out of step: away from the dial's mark at 0.4-0.6 of the hand, towards it at 1.5
+UPMAX, DOWNMAX = 2., 3. # ...and never louder faster than twice the hand
+PLAY = .35             # a turn this small (2 degrees) could be noise, so it does nothing yet
 ZERO_P = .3            # "at 0": the reading is within 0.3 of a volume step of zero
 PS5_BOOST_DB = 12.     # PS5 mode: the sound reaching Line In is weak
 STATUS = {}            # read by the app window: mode, level, message
 CURRENT = {}           # the live Audio object, for the app's dial picture
+VOICE_GONE = [None]    # since when the MixAmp's Voice output has been missing
+AFTER_PS5 = [None]     # when PS5 mode last ended, until the tones are heard again
+REST = None            # set by the app: says when nobody needs the dial (PC locked, nothing playing)
 DEFAULT_IDS = [2,4,0,1] if LOWTONES else [0,1,2,3]
 SETTLE = .35           # discard this much after switching the pilot
 # Each visit: pilot off, standard pilot, stronger pilot, standard again (stability).
@@ -256,7 +266,12 @@ class Audio:
                 log(f'Pilot ONLY to {self.names[0]} at -34 dBFS per tone. Reading {self.names[1]}.')
             n=round(sr*(.010 if cal else BLOCK))
             vd=select_voice(sd) if dual else None
-            if dual and not vd: log('MixAmp Voice output not found. Speaker mode off; headset only.')
+            if dual and not vd:
+                # After a USB dropout the Voice half comes back a little later than the Game half. Wait for it.
+                if VOICE_GONE[0] is None: VOICE_GONE[0]=monotonic()
+                if ZERO_SYNC and monotonic()-VOICE_GONE[0]<15.: raise RuntimeError('MixAmp still starting (Voice output not there yet)')
+                log('MixAmp Voice output not found. Speaker mode off; headset only.')
+            elif dual: VOICE_GONE[0]=None
             self.dual=bool(dual and vd)
             if self.dual:
                 dd=cal['dual']; self.vdev=vd; self.vrate=int(vd[1]['default_samplerate'])
@@ -663,7 +678,7 @@ class DualDetector:
         self.apply=None              # set by Audio: plays the current mode and tier
         self.mode='headset'; self.tier=0
         self.until=-1.; self.vuntil=-1.; self.tchange=-10.; self.upsince=None; self.dark=None
-        self.est=None
+        self.est=None; self.black=None; self.dawn=(-9.,21.)
         self.set_mode('headset',-1.)
     def amin(self,tier,mode=None):
         pa,pi=self.peak[mode or self.mode]
@@ -699,6 +714,12 @@ class DualDetector:
         if stamp<self.vuntil: oa=None
         aa=ag if quietv else av
         vals=[x for x in (aa,oa) if x is not None]
+        if vals and self.black is not None:
+            if stamp-self.black>=.15:          # out of silence: at which volume did the tones come back?
+                det=(self.g if quietv else self.v) if aa is not None else (self.v if quietv else self.g)
+                self.dawn=(stamp,float(np.interp(aa if aa is not None else oa,det.katt,det.klev)))
+            self.black=None
+        elif not vals and self.black is None: self.black=stamp
         if not vals:
             # Neither set readable: nothing is loud. Try the quiet set louder, one step at a time.
             if self.dark is None: self.dark=stamp
@@ -749,12 +770,88 @@ class DualDetector:
         j=int(np.clip(np.searchsorted(det.katt,det.att)-1,0,len(det.katt)-2))
         per=(det.katt[j+1]-det.katt[j])/max(det.klev[j]-det.klev[j+1],1e-6)
         return float(min(HALF_DB,max(.25,.35*per)))
+    def rose(self,now):
+        """Did the big dial come up from 0 just now? Then the small dial may have been moved while silent."""
+        return now-self.dawn[0]<=1.5 and self.dawn[1]<=3.
     def decide(self,now):
         rec=[(lo,hi) for t,lo,hi in list(self.side) if now-t<=SIDE_S]
         if len(rec)<.6*SIDE_S/.010: return None
         if all(lo>SIDE_DB for lo,_ in rec): return 'speakers'
         if all(hi<-SIDE_DB for _,hi in rec): return 'headset'
         return None
+
+class Ends:
+    """The silent end of the big dial. Below 0 there are no tones to read, so a quick turn can go in
+    or out of there between two readings. This says when the dial went to 0 and when it comes back.
+    Silence alone never counts: the last readings must be at 0, or falling fast enough to get there
+    within a tenth of a second. (Pulling the lead out in that same instant looks identical. The volume
+    then goes to 0, which is safe, and follows the dial again once the lead is back.)"""
+    QUIET=('weak','disagree','settling','trailing-loss')
+    def __init__(self):
+        self.d=collections.deque(maxlen=12); self.low=False
+    def feed(self,stamp,p,status):
+        if p is not None:
+            rise=self.low and p<=4.
+            self.low=False
+            if self.d and stamp-self.d[-1][0]>.06: self.d.clear()
+            self.d.append((stamp,p))
+            return 'rise' if rise else None
+        if status not in self.QUIET:             # a small-dial move, a clip or a gap says nothing about 0
+            self.d.clear(); self.low=False
+            return None
+        if not self.d or stamp-self.d[-1][0]<.15: return None
+        t1,last=self.d[-1]
+        d=[(t,v) for t,v in self.d if t1-t<=.035]
+        self.d.clear()
+        rate=(d[0][1]-last)/max(t1-d[0][0],1e-3)
+        falling=len(d)>=4 and all(b[1]<=a[1]+.1 for a,b in zip(d,d[1:])) and rate>=20. and last<=rate*.10
+        if last<=ZERO_P or falling:
+            self.low=True
+            return 'zero'
+        return None
+
+class Blend:
+    """The dial and the volume disagree: after a switch between headset and speakers, or after the A50's own
+    wheel. Every turn still works at once and always goes the way of the hand. The volume moves a little
+    slower than the hand when that takes it further from the dial's mark, a little faster when it brings it
+    closer, so the two meet as you turn and from then on they are the same. Nothing moves while the hand
+    is still, and the volume never rises faster than twice the hand."""
+    def __init__(self,stamp,p,vol,settle=0.):
+        self.calm=stamp+settle       # tones that have just come back swell for a moment: that is no turn
+        self.way=0; self.at=self.p0=float(p); self.q=self.q0=float(vol); self.gap0=self.q-self.p0
+        self.rate=1.; self.full=False; self.seen=(stamp,p); self.track=collections.deque()
+    @property
+    def stuck(self):
+        """Turned right up, and still not at full volume: only a turn back down can fix that."""
+        return self.full and self.q<20.
+    def start(self,way,q):
+        self.way=way; self.p0=self.at; self.q0=self.q=float(q); self.gap0=self.q0-self.p0; p=self.p0; q=self.q0
+        if way>0: self.rate=max(LEAST,min(SLOW,(21.-q)/max(21.-p,.5))) if q>p else max(FAST,min(UPMAX,(21.-q)/max(21.-p,.5)))
+        else: self.rate=max(LEAST,min(SLOW,q/max(p,.5))) if q<p else max(FAST,min(DOWNMAX,q/max(p,.5)))
+        self.full=False
+    def feed(self,stamp,p,vol):
+        """p: where the dial is. vol: the volume now. Gives the volume to set, and whether they have met."""
+        dt=stamp-self.seen[0]
+        if dt>.15 or abs(p-self.seen[1])>3.: self.__init__(stamp,p,vol,.15); return self.q,False    # not a turn we saw
+        self.seen=(stamp,p)
+        if stamp<self.calm: self.at=p; return self.q,False
+        t=self.track; t.append((stamp,p))
+        while stamp-t[0][0]>.31: t.popleft()
+        if self.way==0:
+            d=p-self.at
+            if abs(d)<PLAY:
+                self.at+=d*min(1.,dt/20.)            # the reading may drift over an afternoon; a hand never turns that slowly
+                return self.q,False
+            self.start(1 if d>0 else -1, self.q if abs(self.q-vol)<1. else vol)
+        elif (self.at-p)*self.way>PLAY: self.start(-self.way,vol)
+        elif stamp-t[0][0]>=.25 and max(v for _,v in t)-min(v for _,v in t)<=.25:
+            self.at=sum(v for _,v in t)/len(t); self.way=0
+            return self.q,False
+        self.at=max(self.at,p) if self.way>0 else min(self.at,p)
+        self.q=max(0.,min(21.,self.q0+self.way*self.rate*abs(self.at-self.p0)))
+        if self.way>0 and self.at>=20.4: self.full=True
+        gap=self.q-self.at
+        return self.q, abs(gap)<=.25 or gap*self.gap0<=0
 
 class Control:
     """No queue. Each ADC reading supersedes the previous requested position."""
@@ -763,8 +860,26 @@ class Control:
         # into the quiet stop may finish at 0 after the pilot fades. Never upward,
         # never from silence alone, never after an abrupt loss.
         self.fade=fade
+        self.ends=Ends()
+        self.owned=False; self.near=NEAR; self.back=-1.
         self.reset(actual)
-    def reset(self,actual):
+    def rise0(self,now):
+        """The dial was at 0 a moment ago (nobody could hear this volume), so it counts from 0."""
+        self.from0=now+1.5
+    @property
+    def apart(self): return self.mix is not None and not self.owned
+    def pause(self,now):
+        """The readings stopped for a moment (a busy PC). Nobody touched the volume, so if the dial
+        was in control it carries on, provided they are back within a second."""
+        back=now+CARRY_S if self.owned else self.back
+        self.reset(self.actual)
+        self.back=back
+    def reset(self,actual,wheel=False):
+        if wheel: self.near=NEAR_WHEEL
+        elif self.owned: self.near=NEAR
+        self.back=-1.
+        self.high0=False                 # since then, has the dial been seen above 0?
+        self.from0=-1.; self.mix=None
         self.fade_until=-1.
         self.descent=collections.deque(maxlen=40)
         self.actual=actual
@@ -787,6 +902,7 @@ class Control:
         stamp,seq,p=sample[:3]
         if self.seq==seq: return
         self.seq=seq
+        end=self.ends.feed(stamp,p,sample[3]) if ZERO_SYNC and self.fade else None
         if p is None:
             if self.fade and not self.gap:
                 d=[v for t,v in self.descent if stamp-t<=.25]
@@ -805,7 +921,11 @@ class Control:
             self.goal=self.actual
             self.mode='hold'
             self.confirmed=0
+            if end=='zero' and (self.owned or self.high0):
+                self.owned=True; self.mix=None
+                if self.actual>=1: self.fade_until=stamp+1.2
             return
+        silent=self.gap or self.last is None
         # Forget old acceleration and endpoint evidence when the hand
         # has stopped or started moving away from minimum.
         if stamp-self.last_write>.32: self.confirmed=0
@@ -863,13 +983,29 @@ class Control:
             if not self.owned or elapsed>.30 or old is None or abs(p-old)>3.0:
                 self.owned=False
                 old=None
+        if end=='rise': old=0.                   # it was resting at 0, so this turn started there
+        if p>=OFF_0: self.high0=True
         if not self.owned:
             self.mode='match'
-            # Take over when the dial passes the current level, or reaches 0 (a drop to 0 can only
-            # make things quieter, so it is always safe to resync there).
-            if (old is None or not min(old,p)-.25<=self.actual<=max(old,p)+.25) and not (ZERO_SYNC and p<=ZERO_P):
-                return
-            self.owned=True
+            # In step again when the dial passes the current level, or is turned down to 0 (that can only make
+            # things quieter, so it is always safe). Resting at 0 is not enough: the A50's own wheel must
+            # still be able to turn the sound up. The A50 has whole steps and the dial does not, so a dial
+            # resting beside the current step is in step already. Until then: Blend.
+            zero=ZERO_SYNC and (p<=ZERO_P and self.high0 or stamp<=self.from0)
+            carry=ZERO_SYNC and self.fade and stamp<=self.back
+            still=[v for _,v in rest] if ZERO_SYNC and self.fade and rest and stamp-rest[0][0]>=.2 else None
+            beside=still is not None and max(still)-min(still)<=.3 and abs(center-self.actual)<=self.near
+            if ((old is None or not min(old,p)-.25<=self.actual<=max(old,p)+.25)
+                    and not zero and not carry and not beside):
+                if not (ZERO_SYNC and self.fade): return
+                if self.mix is None: self.mix=Blend(stamp,0. if end=='rise' else p,self.actual,.15 if silent and end!='rise' else 0.)
+                q,met=self.mix.feed(stamp,p,self.actual)
+                if not met:
+                    self.mode='blend'; self.pending=0; self.goal=self.actual; way=self.mix.way
+                    if way and (q-self.actual)*way>=.5:
+                        self.goal=max(0,min(21,int(q+.5) if way>0 else math.ceil(q-.5)))
+                    return
+            self.owned=True; self.near=NEAR; self.back=self.from0=-1.; self.mix=None
         target=p
         self.mode='tracking'
         delta=target-self.actual
@@ -914,7 +1050,9 @@ class Control:
 # =====================================================================
 _COM=[]   # every Windows audio object stays referenced while running
 
+_API=[]
 def win_api():
+    if _API: return _API[0]                     # made once: it is asked for all day
     from ctypes import cast, POINTER, c_wchar_p, c_int, c_void_p, c_longlong
     from comtypes import CLSCTX_ALL, GUID, IUnknown, COMMETHOD
     try: from ctypes import HRESULT
@@ -938,8 +1076,9 @@ def win_api():
             COMMETHOD([],HRESULT,'SetDefaultEndpoint',(['in'],c_wchar_p,'wszDeviceId'),(['in'],c_int,'eRole')),
             COMMETHOD([],HRESULT,'SetEndpointVisibility',(['in'],c_wchar_p),(['in'],c_int)),
         ]
-    return dict(cast=cast,POINTER=POINTER,CLSCTX_ALL=CLSCTX_ALL,GUID=GUID,client=comtypes.client,
-                AU=AudioUtilities,IVol=IAudioEndpointVolume,IPolicyConfig=IPolicyConfig)
+    _API.append(dict(cast=cast,POINTER=POINTER,CLSCTX_ALL=CLSCTX_ALL,GUID=GUID,client=comtypes.client,
+                     AU=AudioUtilities,IVol=IAudioEndpointVolume,IPolicyConfig=IPolicyConfig))
+    return _API[0]
 
 def render_devices(w):
     enum=w['AU'].GetDeviceEnumerator(); _COM.append(enum)
@@ -957,7 +1096,8 @@ class WinAudio:
     def __init__(self,cfg):
         self.w=w=win_api(); self.cfg=cfg
         devs={i:(n,d) for i,n,d in render_devices(w)}
-        for mode in ('headset','speakers'):
+        # The A50's own output disappears while its base station is on the PS5. The speakers do not need it.
+        for mode in ('speakers',):
             if cfg[mode]['id'] not in devs: raise RuntimeError(f"{cfg[mode]['name']} not found. Plug it in, or run --devices again.")
         raw=devs[cfg['speakers']['id']][1].Activate(w['IVol']._iid_,w['CLSCTX_ALL'],None); _COM.append(raw)
         self.vol=w['cast'](raw,w['POINTER'](w['IVol'])); _COM.append(self.vol)
@@ -971,23 +1111,49 @@ class WinAudio:
         for role in (0,1):          # console and multimedia; the communications device is left alone
             self.pc.SetDefaultEndpoint(self.cfg[mode]['id'],role)
 
+_READY={}
+def output_ready(ident):
+    """Is this playback device there and plugged in? Asks one kept object, so it can be asked all day."""
+    try:
+        if 'enum' not in _READY: _READY['enum']=win_api()['AU'].GetDeviceEnumerator()
+        if ident not in _READY: _READY[ident]=_READY['enum'].GetDevice(ident)
+        return _READY[ident].GetState()==1
+    except Exception:
+        _READY.clear()                          # start afresh next time
+        return False
+
+def output_state(ident,keep={}):
+    """Windows' own word on a playback device: 1 = plugged in, 8 = nothing in the jack, 4 = gone, 2 = disabled.
+    None = no answer. For one thread only: it keeps its own objects."""
+    try:
+        if 'enum' not in keep: keep['enum']=win_api()['AU'].GetDeviceEnumerator()
+        if ident not in keep: keep[ident]=keep['enum'].GetDevice(ident)
+        return int(keep[ident].GetState())
+    except Exception:
+        keep.clear(); return None
+
+def capture_volume(name_part='line in'):
+    """The volume control of the Realtek Line In, or None. Only ever read."""
+    w=win_api()
+    enum=w['AU'].GetDeviceEnumerator(); _COM.append(enum)
+    coll=enum.EnumAudioEndpoints(1,1); _COM.append(coll)       # active recording devices
+    for i in range(coll.GetCount()):
+        dev=coll.Item(i); _COM.append(dev)
+        wrap=w['AU'].CreateDevice(dev); _COM.append(wrap)
+        n=(wrap.FriendlyName or '').casefold()
+        if name_part in n and 'realtek' in n:
+            raw=dev.Activate(w['IVol']._iid_,w['CLSCTX_ALL'],None); _COM.append(raw)
+            v=w['cast'](raw,w['POINTER'](w['IVol'])); _COM.append(v)
+            return v
+    return None
+
 def capture_level(name_part='line in'):
     """Windows recording level of the Realtek Line In (0-100), or None. Read only."""
     try:
-        w=win_api()
-        enum=w['AU'].GetDeviceEnumerator(); _COM.append(enum)
-        coll=enum.EnumAudioEndpoints(1,1); _COM.append(coll)       # active recording devices
-        for i in range(coll.GetCount()):
-            dev=coll.Item(i); _COM.append(dev)
-            wrap=w['AU'].CreateDevice(dev); _COM.append(wrap)
-            n=(wrap.FriendlyName or '').casefold()
-            if name_part in n and 'realtek' in n:
-                raw=dev.Activate(w['IVol']._iid_,w['CLSCTX_ALL'],None); _COM.append(raw)
-                v=w['cast'](raw,w['POINTER'](w['IVol'])); _COM.append(v)
-                return round(100*float(v.GetMasterVolumeLevelScalar()))
+        v=capture_volume(name_part)
+        return None if v is None else round(100*float(v.GetMasterVolumeLevelScalar()))
     except Exception:
         return None
-    return None
 
 def line_in_level():
     if os.name!='nt': return None
@@ -1093,41 +1259,69 @@ class Speaker:
         self.win=win; self.reset()
     def reset(self):
         self.owned=False; self.prev=None; self.last_set=None; self.seq=-1; self.last_write=-1.
-        self.hist=collections.deque(maxlen=3); self.desc=collections.deque(maxlen=40); self.last_poll=-1.
-        self.msg='Speakers: turn the big dial down to 0 to take over.'
+        self.near=.6                 # this close (3% of the volume) counts as in step already
+        self.high0=False             # has the dial been seen above 0?
+        self.from0=-1.; self.mix=None
+        self.hist=collections.deque(maxlen=3); self.desc=collections.deque(maxlen=40); self.last_poll=-1.; self.ends=Ends()
+        self.msg=self.say(self.win.get()) if ZERO_SYNC else 'Speakers: turn the big dial down to 0 to take over.'
+    def say(self,q): return f'Speakers {round(100*q/21)}%'
+    def rise0(self,now): self.from0=now+1.5
+    @property
+    def apart(self): return self.mix is not None and not self.owned
     def feed(self,sample):
         stamp,seq,p,status=sample[:4]
         if seq<=self.seq: return
         self.seq=seq
+        end=self.ends.feed(stamp,p,status) if ZERO_SYNC else None
         if p is None:
             d=[v for t,v in self.desc if stamp-t<=.25]
             if (self.owned and status in ('weak','disagree','settling') and len(d)>=2 and d[-1]<=2. and
                     max(b-a for a,b in zip(d,d[1:]))<=.3 and (d[0]-d[-1]>=.8 or d[-1]<=.3)):
                 self.put(0.,stamp)
             self.desc.clear(); self.hist.clear(); self.prev=None
+            if end=='zero' and (self.high0 or self.owned and self.last_set!=0.): self.owned=True; self.mix=None; self.put(0.,stamp)
             return
+        if end=='rise': self.prev=0.
         self.desc.append((stamp,p)); self.hist.append(p)
         q=float(np.median(self.hist))
+        if q>=OFF_0: self.high0=True
         if not self.owned:
             cur=self.win.get()
-            if (self.prev is not None and min(self.prev,q)-.25<=cur<=max(self.prev,q)+.25) or q<=ZERO_P:
-                self.owned=True
-            else:
+            if (self.prev is not None and min(self.prev,q)-self.near<=cur<=max(self.prev,q)+self.near) or q<=ZERO_P and self.high0 or stamp<=self.from0:
+                self.owned=True; self.last_set=cur; self.mix=None; self.from0=-1.
+            elif not ZERO_SYNC:
                 self.prev=q
                 self.msg=f'Speakers {round(100*cur/21)}%: turn the big dial down to 0 to take over.'
                 return
+            else:
+                if self.mix is None:
+                    self.mix=Blend(stamp,0. if end=='rise' else q,cur,.15 if self.prev is None else 0.); self.last_set=cur; self.near=.25; self.msg=self.say(cur)
+                v,met=self.mix.feed(stamp,q,self.last_set)
+                self.prev=q
+                if met: self.owned=True; self.mix=None
+                else:
+                    if self.mix.way and abs(v-self.last_set)>=.12 and stamp-self.last_write>=.02 and not self.moved(): self.put(v,stamp)
+                    if self.mix is not None and self.mix.stuck: self.msg=self.say(self.last_set)+': turn the big dial down to 0 to take over.'
+                    return
         self.prev=q
         if (self.last_set is None or abs(q-self.last_set)>=.12) and stamp-self.last_write>=.02:
-            self.put(q,stamp)
+            if self.last_set is None or not self.moved(): self.put(q,stamp)
     def put(self,q,stamp):
         self.win.set(q); self.last_set=q; self.last_write=stamp
-        self.msg=f'Speakers {round(100*q/21)}%'
+        self.msg=self.say(q)
     def poll(self,now):
         if now-self.last_poll<.25: return
         self.last_poll=now
-        if self.owned and self.last_set is not None and abs(self.win.get()-self.last_set)>.3:
-            self.owned=False; self.prev=None
-            self.msg='Speaker volume changed elsewhere. Turn the big dial through it to take over.'
+        self.moved()
+    def moved(self):
+        """Has something else (a volume key) changed the volume? Then the dial lets go. Looked at before
+        every change too, so the dial never writes over a key press it has not noticed yet."""
+        if not (self.owned or self.mix) or self.last_set is None: return False
+        cur=self.win.get()
+        if abs(cur-self.last_set)<=.3: return False
+        self.owned=False; self.mix=None; self.prev=None; self.high0=False; self.near=.25      # so one press (2%) is never undone
+        self.msg=self.say(cur) if ZERO_SYNC else 'Speaker volume changed elsewhere. Turn the big dial through it to take over.'
+        return True
 
 def ask(device):
     # This handle remains open. Discard unsolicited and queued old replies
@@ -1136,6 +1330,30 @@ def ask(device):
         if not device.read(64): break
     else: raise RuntimeError('Busy USB input queue')
     return _read(device)
+
+class HeadsetGone(Exception):
+    """The A50 base station is not there, or does not answer."""
+
+class Watch:
+    """Works out why there is no clear reading. 'cable': the tones stopped dead while the dial was up.
+    'tones': they come back strong but wrong, as after a press on EQ or Dolby. Silence that began with the
+    dial at 0, or running down to it, is simply 0. None: nothing to say."""
+    ODD=('disagree','over-range','clip')
+    def __init__(self,start): self.last=None; self.kind=None; self.since=start; self.start=start; self.seen=False
+    def look(self,rows,now,level):
+        rows=rows[-15:]
+        if len(rows)<10: return None
+        good=[x for x in rows if x[2] is not None]
+        if good:
+            self.last=good[-1][2]; self.seen=True; AFTER_PS5[0]=None
+            if len(good)>=5: self.kind=None; return None
+        n=len(rows); odd=sum(x[3] in self.ODD and (x[3]!='disagree' or x[6]>=20.) for x in rows); quiet=sum(x[3]=='weak' for x in rows)
+        kind='tones' if odd>=.7*n else 'cable' if quiet>=.9*n else None
+        if kind!=self.kind: self.kind=kind; self.since=now
+        if kind=='tones': return 'tones' if now-self.since>=2. else None
+        if kind!='cable': return None
+        if not self.seen: return 'cable' if AFTER_PS5[0] is not None and now-self.start>=20. else None
+        return 'cable' if now-self.since>=3. and self.last>1.5 and level else None
 
 class Journal:
     """Last minute of numerical telemetry only. No audio or media contents."""
@@ -1180,35 +1398,44 @@ def live(a,cal):
                         calibration={k:cal[k] for k in keys},rate=a.detector.n*100)
     if dual: a.journal.info['dual']=cal['dual']
     a.journal.recent.clear()
-    win=spk=None
+    win=spk=cfg=None
     if dual:
+        try: cfg=json.loads(MODES.read_text()); cfg['speakers']['id'],cfg['headset']['id']
+        except Exception as e: log(f'Pick the outputs again ({e}). Headset control carries on.'); cfg=None; dual=False
+    def join():
+        # The speakers' output only exists while they are plugged in. After PS5 mode they may come
+        # back later than the headset, so this is tried again until it works.
+        nonlocal win,spk,dual
         try:
-            win=WinAudio(json.loads(MODES.read_text()))
-            spk=Speaker(win)
+            w=WinAudio(cfg); spk=Speaker(w); win=w; dual=True
+            return True
         except Exception as e:
-            # Never let the speaker side stop the headset side.
-            log(f'Speaker mode off for now ({e}). Headset control carries on.')
             dual=False
+            return e
+    if dual:
+        e=join()
+        if e is not True: log(f'Speaker mode waits for the speakers ({e}). Headset control carries on.')
     if getattr(a,'dual',False):
         a.set_mode('headset',monotonic())   # Voice tones still guard against small-dial moves
     else:
         a.hz=1
     sleep(.8)
-    # Do not start while the big dial reads full volume. Wait for a small turn down.
-    # The control then starts from the last full-volume reading, so the turn
-    # down counts as a crossing only if the headset is also at full volume.
-    told=False
     resume=None
-    while True:
-        valid=[r for r in list(a.journal.recent)[-12:] if r[2] is not None]
-        if not valid or valid[-1][2]<20.6: break
-        resume=valid[-1][1]
-        if not told:
-            log('The big dial is at maximum. Turn it down a little to start.')
-            told=True
-        if HALT.exists(): return
-        if not a.alive(): raise RuntimeError('Audio stopped')
-        sleep(.05)
+    if not ZERO_SYNC:
+        # Old rule, kept for the regression tests: do not start while the big dial reads full volume.
+        # (A dial that is out of step never sets anything, at full or anywhere else, so waiting here
+        # only left the small dial dead with nothing on screen.)
+        told=False
+        while True:
+            valid=[r for r in list(a.journal.recent)[-12:] if r[2] is not None]
+            if not valid or valid[-1][2]<20.6: break
+            resume=valid[-1][1]
+            if not told:
+                log('The big dial is at maximum. Turn it down a little to start.')
+                told=True
+            if HALT.exists(): return
+            if not a.alive(): raise RuntimeError('Audio stopped')
+            sleep(.05)
     ref=[cal.get('hum_db') if cal.get('kind')=='angle' else None]
     def humcheck():
         # One soft check of Line In level against the measurement, using the 1 kHz hum.
@@ -1222,9 +1449,22 @@ def live(a,cal):
     humcheck()
     if dual: log('Ready. Small dial: Game side = headset, Voice side = speakers. Ctrl+C to stop.')
     else: log('Ready. Move through the current headset level once. Ctrl+C to stop.')
-    with _station() as d:
-        d.set_nonblocking(1)
-        core=Control(ask(d),fade=cal.get('kind')=='angle')
+    watch=Watch(monotonic()); known=[False]; away=[None]; spot=[None]     # away: since when the A50 has been missing
+    route=[None,0.]              # the Windows output still to be switched to, and when to try again
+    def run(d):
+        # d is None while the A50 does not answer. The speakers carry on without it.
+        nonlocal win,spk,dual
+        def ask(d):
+            if not soft: return globals()['ask'](d)
+            try: return globals()['ask'](d)
+            except Exception as e: raise HeadsetGone(str(e)) from None
+        def send(d,msg):
+            if not soft: return _send(d,msg)
+            try: return _send(d,msg)
+            except Exception as e: raise HeadsetGone(str(e)) from None
+        if d is not None: d.set_nonblocking(1)
+        core=Control(ask(d) if d is not None else 0,fade=cal.get('kind')=='angle')
+        retry=monotonic()+1.+(min(4.,(monotonic()-away[0])/15.) if away[0] is not None else 0.)
         # A crossing before startup or an external adjustment cannot take control.
         def checkpoint():
             if a.latest is not None: core.seq=a.latest[1]-1
@@ -1244,7 +1484,7 @@ def live(a,cal):
             row=a.latest
             if row is None or monotonic()-row[0]>.070 or monotonic()-a.outtime>.17:
                 if not a.alive(): raise RuntimeError('Audio stopped')
-                core.reset(core.actual)
+                core.pause(monotonic())
                 checkpoint()
                 return False
             if row[1]>core.seq:
@@ -1253,7 +1493,7 @@ def live(a,cal):
                 # A suspended or overflowing reader must wait for pickup.
                 batch=list(a.journal.recent)
                 if not batch or core.seq<batch[0][1]-1:
-                    core.reset(core.actual)
+                    core.pause(monotonic())
                     checkpoint()
                     return False
                 for sample in batch:
@@ -1276,16 +1516,23 @@ def live(a,cal):
             paused=None
             return True
         stopcheck=0.
-        known=[False]
         spk_shown=[None]
+        again=0.; missing=False
         def switch(m,now):
             # Small dial crossed into the other half (or first clear reading at start).
+            same=m=='headset' and a.detector.mode==m      # first reading, and nothing has moved: keep control
+            rose=a.detector.rose(now) and not same
             if m!=a.detector.mode: a.set_mode(m,now)
+            route[0]=None
             try: win.set_default(m)
-            except Exception as e: log(f'Could not switch Windows output: {e}')
-            core.reset(ask(d)); checkpoint()
-            spk.reset(); spk.seq=a.latest[1] if a.latest is not None else -1
+            except Exception as e:
+                route[0]=m                                 # not there yet: try again until it is
+                if m!='headset' or away[0] is None: log(f'Could not switch Windows output: {e}')
             known[0]=True
+            if not same and d is not None:
+                level=ask(d); core.reset(level,wheel=level!=core.actual); core.ends=Ends(); checkpoint()
+            spk.reset(); spk.seq=a.latest[1] if a.latest is not None else -1
+            if rose: (core if m=='headset' else spk).rise0(monotonic())
             a.journal.add(monotonic(),'mode-'+m,core.actual,core.goal)
             log('Headset mode: big dial sets the A50.' if m=='headset' else
                 'Speaker mode: big dial sets the speakers.')
@@ -1294,26 +1541,56 @@ def live(a,cal):
             if now>=stopcheck:
                 if HALT.exists(): break
                 if PS5.exists(): return 'ps5'
+                if REST is not None and REST(): return 'rest'
                 stopcheck=now+.15
                 humcheck()
+                if route[0] is not None and now>=route[1]:
+                    route[1]=now+1.
+                    try: win.set_default(route[0]); route[0]=None
+                    except Exception: pass
+                if soft and a.dual:
+                    on=dual and a.detector.mode=='speakers'
+                    t=watch.look(list(a.journal.recent),now,(spk.last_set or 0.) if on else core.actual if d is not None else 0)
+                    if d is not None or on: STATUS['trouble']=t
+                    STATUS['gap']=bool(spk.apart if on else core.apart)
             if a.latest is None or now-a.latest[0]>.35 or now-a.outtime>.35:
                 raise RuntimeError('Audio disconnected')
+            if cfg and win is None and now>=again:
+                again=now+1.                       # are the speakers plugged in yet?
+                missing=a.detector.decide(now)=='speakers'      # small dial on Voice, nothing to switch to
+                if output_ready(cfg['speakers']['id']):
+                    if join() is True:
+                        log('Speakers found. Small dial: Game side = headset, Voice side = speakers.')
+                        known[0]=False; missing=False; last_shown=None
+                    else: again=now+10.
             if dual:
                 if not a.alive(): raise RuntimeError('Audio disconnected')
                 m=a.detector.decide(now)
                 if m is not None and (m!=a.detector.mode or not known[0]):
+                    if m!=a.detector.mode or m!='headset': expected=None
                     switch(m,now)
-                    expected=None; last_shown=None
+                    last_shown=None
                 if a.detector.mode=='speakers':
                     for sample in list(a.journal.recent):
                         if sample[1]>spk.seq: spk.feed(sample)
                     spk.poll(now)
                     if spk.msg!=spk_shown[0] and now-last_log>.12:
                         log(spk.msg); spk_shown[0]=spk.msg; last_log=now
-                        STATUS.update(mode='speakers',msg=spk.msg,level=spk.last_set)
+                        STATUS.update(mode='speakers',msg=spk.msg,level=spk.last_set,gap=spk.apart)
                     sleep(.004)
                     continue
                 spk_shown[0]=None
+            if d is None:
+                # No A50. Keep looking for it, and say so only when the dial is turned and nothing can happen.
+                p=a.latest[2]
+                if p is not None and spot[0] is None: spot[0]=p
+                turned=p is not None and abs(p-spot[0])>.7
+                if turned and STATUS.get('trouble')!='a50': STATUS['trouble']='a50'
+                if last_shown!='gone':
+                    last_shown='gone'; STATUS.update(mode='headset',msg='The A50 is not answering.',level=None,gap=False)
+                if now>=retry: return 'look'
+                sleep(.01)
+                continue
             if (a.latest[1]==core.seq or now-a.latest[0]>.070 or now-a.outtime>.17) and now<nextcheck and expected is None:
                 sleep(.0015)
                 continue
@@ -1337,12 +1614,12 @@ def live(a,cal):
                         sleep(.003)
                         continue
                     else:
-                        core.reset(actual)
+                        core.reset(actual,wheel=True)
                         checkpoint()
                         a.journal.add(t1,'readback-change',actual,actual)
                     expected=None
                 elif core.actual!=actual:
-                    core.reset(actual)
+                    core.reset(actual,wheel=True)
                     checkpoint()
                     a.journal.add(t1,'external',actual,actual)
                 nextcheck=t1+.25
@@ -1357,7 +1634,7 @@ def live(a,cal):
                 if (desire is not None and t1-last_sent>=.009 and t1-t0<.065 and
                         not HALT.exists() and a.latest[1]==core.seq):
                     last_sent=monotonic()
-                    _send(d,[2,12,5,0,8,27,255,desire])
+                    send(d,[2,12,5,0,8,27,255,desire])
                     core.last_write=last_sent
                     core.zero_until=-1.
                     expected=desire
@@ -1370,6 +1647,9 @@ def live(a,cal):
                 if not good:
                     if paused is None or now-paused<.25: continue
                     msg='A50 0% (holding)' if pct==0 else 'No clear reading. Holding at %d%%.'%pct
+                    if missing: msg='Speakers not plugged in. Plug them into the PC, or turn the small dial to Game.'
+                elif core.apart:
+                    msg=f'A50 {pct}%'+(': turn the big dial down to 0 to take over.' if core.mix.stuck else '')
                 elif not core.owned:
                     way='up' if core.prev<core.actual else 'down'
                     if abs(core.prev-core.actual)<.8:way='slightly'
@@ -1377,9 +1657,32 @@ def live(a,cal):
                 else: msg=f'A50 {pct}%'
                 if msg!=last_shown:
                     log(msg)
-                    STATUS.update(mode=a.detector.mode if dual else 'headset',msg=msg,level=core.actual)
+                    STATUS.update(mode=a.detector.mode if dual else 'headset',msg=msg,level=core.actual,gap=core.apart)
                 last_log=now
                 last_shown=msg
+    soft=ZERO_SYNC and getattr(a,'dual',False)
+    if not soft:
+        with _station() as d: return run(d)
+    def gone(e):
+        if away[0] is None: away[0]=monotonic(); log(f'The A50 is not answering ({e}). The speakers still work.')
+    while True:
+        st=d=None
+        try:
+            st=_station(); d=st.__enter__()
+            if away[0] is not None: d.set_nonblocking(1); ask(d)       # really there again?
+        except Exception as e:
+            if d is None: st=None
+            d=None; gone(e)
+        try:
+            if d is not None and away[0] is not None:
+                away[0]=spot[0]=None; STATUS['trouble']=None; known[0]=False; log('The A50 is back.')
+            back=run(d)
+            if back!='look': return back
+        except HeadsetGone as e: gone(e)
+        finally:
+            if st is not None:
+                try: st.__exit__(None,None,None)
+                except Exception: pass
 
 # =====================================================================
 # Guided dial measurement. Never opens the A50. Never changes any setting.

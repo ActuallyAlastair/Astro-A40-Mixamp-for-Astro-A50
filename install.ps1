@@ -23,6 +23,8 @@ function Stop-All {
     # This app, the old MixAmp script, and the old USB dial scripts.
     Stop-Matching 'pythonw.exe' 'MixAmpApp\.pyw'
     Stop-Matching 'python.exe'  'MixAmpApp\.pyw'
+    Stop-Matching 'pythonw.exe' 'mixamp_host\.py'
+    Stop-Matching 'python.exe'  'mixamp_host\.py'
     Stop-Matching 'powershell.exe' '(?i)knob\.ps1|A50-Clock\.ps1|Knob-Personal\.ps1|A50-Background\.ps1'
     New-Item -ItemType Directory -Path $data -Force | Out-Null
     $stop = Join-Path $data 'stop'
@@ -53,18 +55,13 @@ if (-not $py) {
 if (-not $py) { throw 'Python could not be found or installed.' }
 $py = $py.Trim()
 $pyw = Join-Path (Split-Path $py) 'pythonw.exe'
-$ErrorActionPreference = 'Continue'
-& $py -c "import tkinter"
-$tkOk = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = 'Stop'
-if (-not $tkOk) { throw 'This Python has no tkinter. Reinstall Python from python.org with "tcl/tk" ticked.' }
 
 # 2. Packages.
-Say 'Installing the Python packages (numpy, sounddevice, hidapi, pycaw, comtypes, pystray, pillow)...'
+Say 'Installing the Python packages (numpy, sounddevice, hidapi, pycaw, comtypes, pillow, PySide6). The last one is large, so this can take a few minutes...'
 $ErrorActionPreference = 'Continue'
-& $py -m pip install --upgrade --disable-pip-version-check numpy sounddevice hidapi pycaw comtypes pystray pillow
+& $py -m pip install --upgrade --disable-pip-version-check numpy sounddevice hidapi pycaw comtypes pillow PySide6-Essentials
 $pipOk = ($LASTEXITCODE -eq 0)
-& $py -c "import sys; sys.path.insert(0, r'$src'); import mixamp_engine"
+& $py -c "import sys; sys.path.insert(0, r'$src'); import mixamp_engine, mixamp_dial, mixamp_popup, PySide6.QtNetwork"
 $loadOk = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = 'Stop'
 if (-not $pipOk) { throw 'Package install failed.' }
@@ -85,9 +82,13 @@ if (Get-ItemProperty -Path $run -Name 'MixAmpA50Bridge' -ErrorAction SilentlyCon
 }
 
 # 4. Copy the app.
-foreach ($f in 'MixAmpApp.pyw', 'mixamp_engine.py', 'knob.ps1', 'install.ps1', 'Install.cmd', 'Uninstall.cmd', 'README.txt', 'mixamp.ico', 'mixamp.png') {
+foreach ($f in 'MixAmpApp.pyw', 'mixamp_host.py', 'mixamp_dial.py', 'mixamp_popup.py', 'mixamp_engine.py', 'knob.ps1', 'install.ps1', 'Install.cmd', 'Uninstall.cmd', 'README.txt', 'mixamp.ico', 'mixamp.png') {
     $p = Join-Path $src $f
     if (Test-Path -LiteralPath $p) { if ((Resolve-Path $p).Path -ne (Join-Path $dest $f)) { Copy-Item -LiteralPath $p -Destination $dest -Force } }
+}
+foreach ($d in 'art', 'fonts') {
+    $p = Join-Path $src $d
+    if ((Test-Path -LiteralPath $p) -and ($src.TrimEnd('\') -ne $dest)) { Copy-Item -LiteralPath $p -Destination $dest -Recurse -Force }
 }
 
 # 5. Shortcuts: Start menu, and start with Windows (hidden by the clock).

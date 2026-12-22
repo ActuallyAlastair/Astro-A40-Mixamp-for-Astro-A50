@@ -10,6 +10,10 @@ Your data (measured profile, chosen outputs) lives in
 Uninstall: Uninstall.cmd (keeps your data).
 
 Files:
-  MixAmpApp.pyw     the window, tray icon, set-up guide
+  MixAmpApp.pyw     the window, tray icon, popups, set-up guide
+  mixamp_dial.py    the amp on screen: dials, lights, sync guidance
+  mixamp_popup.py   the popups over games
+  mixamp_host.py    runs the volume control in its own process
+  art, fonts        the dial pictures and the typeface (Archivo, SIL Open Font License)
   mixamp_engine.py  measuring and live control (same code as MixAmp-Calibrated.py)
   knob.ps1          the USB dial (presses unchanged; turn right/left = PS5 mode on/off)
